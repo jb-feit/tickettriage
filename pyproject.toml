@@ -1,12 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tickettriage"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = []  # pinned in requirements*.txt
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
 # Tool configuration only (the project is run from source, not packaged).
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+filterwarnings = ["ignore:Using `httpx` with `starlette.testclient`"]
 
 [tool.ruff]
 line-length = 100
 target-version = "py311"
 src = ["src"]
+extend-exclude = ["notebooks"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B"]

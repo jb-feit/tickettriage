@@ -1,4 +1,6 @@
-# Week 1: only the database (Postgres + pgvector). api / worker / dashboard arrive in later weeks.
+# Local development: database + prediction service.
+#   docker compose up -d --build      start both
+#   docker compose up -d db           database only (then run the API with uvicorn)
 services:
   db:
     image: pgvector/pgvector:pg16
@@ -16,6 +18,22 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+    env_file: .env
+    environment:
+      POSTGRES_HOST: db        # inside the compose network the database is called "db"
+      MODEL_SOURCE: local      # reads ./artifacts (mounted below); AWS uses s3
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./artifacts:/app/artifacts:ro
 
 volumes:
   pgdata:

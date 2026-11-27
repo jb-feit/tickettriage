@@ -1,0 +1,36 @@
+FROM python:3.11-slim
+
+# 1 = bake CPU PyTorch and the local embedding model into the image (EMBEDDING_BACKEND=local)
+# 0 = lean image for EMBEDDING_BACKEND=bedrock
+ARG WITH_LOCAL_EMBEDDINGS=1
+ARG LOCAL_EMBED_MODEL=sentence-transformers/all-MiniLM-L6-v2
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONPATH=/app/src \
+    HF_HOME=/opt/hf
+
+WORKDIR /app
+
+COPY requirements.txt requirements-api.txt requirements-local-embeddings.txt ./
+RUN pip install -r requirements.txt -r requirements-api.txt
+
+RUN if [ "$WITH_LOCAL_EMBEDDINGS" = "1" ]; then \
+      pip install torch --index-url https://download.pytorch.org/whl/cpu && \
+      pip install -r requirements-local-embeddings.txt && \
+      python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('${LOCAL_EMBED_MODEL}')" && \
+      chmod -R a+rX /opt/hf ; \
+    fi
+
+COPY src ./src
+
+# Run as an unprivileged user, not root.
+RUN useradd --create-home --uid 10001 app
+USER app
+
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"
+
+CMD ["uvicorn", "--factory", "tickettriage.api.app:create_app", "--host", "0.0.0.0", "--port", "8000"]

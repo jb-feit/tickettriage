@@ -8,6 +8,21 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: tickettriage_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://postgres:test@localhost:5432/tickettriage_test
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -25,5 +40,72 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker build -f docker/Dockerfile.train -t tickettriage-train:ci .
-# Week 2: add a job that pushes the image to ECR (using GitHub OIDC, no stored keys)
-# and deploys to the EC2 instance.
+      # Lean variant (no PyTorch) keeps this check fast; the deploy job builds the real one.
+      - run: >-
+          docker build -f docker/Dockerfile.api --build-arg WITH_LOCAL_EMBEDDINGS=0
+          -t tickettriage-api:ci .
+
+  # Runs only on pushes to main, and only after you have set the AWS variables
+  # described in docs/DEPLOY_AWS.md. Until then this job is skipped and CI stays green.
+  deploy:
+    runs-on: ubuntu-latest
+    needs: [test, docker-build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AWS_ROLE_ARN != ''
+    permissions:
+      id-token: write   # lets the job get short-lived AWS credentials via OIDC (no stored keys)
+      contents: read
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      BUCKET: ${{ vars.S3_BUCKET }}
+      INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+      ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY || 'tickettriage' }}
+      EMBEDDING_BACKEND: ${{ vars.EMBEDDING_BACKEND || 'local' }}
+      WITH_LOCAL_EMBEDDINGS: ${{ vars.WITH_LOCAL_EMBEDDINGS || '1' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push the api image
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          IMAGE="${REGISTRY}/${ECR_REPOSITORY}:api-${GITHUB_SHA}"
+          docker build -f docker/Dockerfile.api \
+            --build-arg WITH_LOCAL_EMBEDDINGS="${WITH_LOCAL_EMBEDDINGS}" -t "$IMAGE" .
+          docker push "$IMAGE"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
+      - name: Upload deployment files to S3
+        run: |
+          aws s3 cp deploy/docker-compose.prod.yml "s3://${BUCKET}/deploy/docker-compose.prod.yml"
+          aws s3 cp deploy/deploy.sh "s3://${BUCKET}/deploy/deploy.sh"
+
+      - name: Deploy to the EC2 instance through SSM
+        run: |
+          CMD="aws s3 cp s3://${BUCKET}/deploy/deploy.sh /tmp/deploy.sh --region ${AWS_REGION}"
+          CMD="${CMD} && AWS_REGION=${AWS_REGION} BUCKET=${BUCKET} IMAGE=${IMAGE}"
+          CMD="${CMD} EMBEDDING_BACKEND=${EMBEDDING_BACKEND} bash /tmp/deploy.sh"
+          jq -n --arg cmd "$CMD" '{commands: [$cmd]}' > ssm-params.json
+
+          CMD_ID=$(aws ssm send-command --instance-ids "$INSTANCE_ID" \
+            --document-name AWS-RunShellScript --comment "tickettriage ${GITHUB_SHA}" \
+            --parameters file://ssm-params.json --query Command.CommandId --output text)
+          sleep 5
+          aws ssm wait command-executed --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" || true
+
+          show() {
+            aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" \
+              --query "$1" --output text
+          }
+          STATUS=$(show Status)
+          echo "---- output ----";  show StandardOutputContent
+          echo "---- errors ----";  show StandardErrorContent
+          echo "status: ${STATUS}"
+          test "$STATUS" = "Success"

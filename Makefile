@@ -1,7 +1,8 @@
 # Run these inside your activated virtualenv (see README quickstart).
 PY ?= python
+export PYTHONPATH := $(CURDIR)/src
 
-.PHONY: data embed train all test lint check-bedrock docker-build docker-train db-up db-down db-psql
+.PHONY: data embed train all test lint check-bedrock notebook dashboard api load-vectors publish-model up down docker-build docker-train db-up db-down db-psql
 
 data:            ## download + clean + split the dataset
 	$(PY) -m tickettriage.data
@@ -19,6 +20,27 @@ test:
 
 lint:
 	$(PY) -m ruff check .
+
+notebook:        ## open the step-by-step exploration notebook
+	jupyter lab notebooks/
+
+dashboard:       ## local data + model explorer in the browser
+	streamlit run dashboard/app.py
+
+api:             ## run the prediction API locally (http://localhost:8000/docs)
+	$(PY) -m uvicorn --factory tickettriage.api.app:create_app --reload
+
+load-vectors:    ## load the dataset's vectors into Postgres (ops.samples)
+	$(PY) -m tickettriage.load_vectors
+
+publish-model:   ## upload the trained model to S3 (needs S3_BUCKET in .env)
+	$(PY) -m tickettriage.model_store publish
+
+up:              ## start database + api in Docker
+	docker compose up -d --build
+
+down:
+	docker compose down
 
 check-bedrock:   ## smoke-test Bedrock access (embeddings; add --judge for an LLM)
 	$(PY) -m tickettriage.check_bedrock
@@ -41,4 +63,5 @@ db-down:
 	docker compose down
 
 db-psql:
-	docker compose exec db psql -U $${POSTGRES_USER:-tickettriage} -d $${POSTGRES_DB:-tickettriage}
+# 	docker compose exec db psql -U $${POSTGRES_USER:-tickettriage} -d $${POSTGRES_DB:-tickettriage}
+	docker compose exec db sh -c "psql -U $$POSTGRES_USER -d $$POSTGRES_DB"

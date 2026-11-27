@@ -9,3 +9,7 @@ __pycache__
 .ruff_cache
 docs
 tests
+deploy
+notebooks
+dashboard
+.github
