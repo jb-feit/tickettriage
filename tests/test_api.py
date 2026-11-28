@@ -113,3 +113,13 @@ def test_metrics_endpoint_counts_predictions(settings):
     assert 'tickettriage_predictions_total{auto_routed="true",intent="get_refund"} 1.0' in text
     assert 'tickettriage_model_info{version="baseline-test1234"} 1.0' in text
     assert "tickettriage_predict_latency_seconds_count 1.0" in text
+
+
+def test_predict_passes_batch_id_and_rejects_bad_ones(settings):
+    repo = FakeRepo()
+    with make_client(settings, repo=repo) as client:
+        assert client.post("/predict", json={"text": "hi"}).status_code == 200
+        ok = client.post("/predict", json={"text": "hi", "batch_id": "replay-001"})
+        bad = client.post("/predict", json={"text": "hi", "batch_id": "bad id;"})
+    assert ok.status_code == 200 and bad.status_code == 422
+    assert [r["batch_id"] for r in repo.rows] == [None, "replay-001"]

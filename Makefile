@@ -5,7 +5,7 @@ VENV_PY := $(firstword $(wildcard .venv/Scripts/python.exe .venv/bin/python))
 PY ?= $(if $(VENV_PY),$(VENV_PY),python)
 export PYTHONPATH := $(CURDIR)/src
 
-.PHONY: data embed train all test lint check-bedrock notebook dashboard api load-vectors publish-model up down docker-build docker-train db-up db-down db-psql
+.PHONY: data embed train all test lint check-bedrock notebook dashboard api load-vectors etl publish-model up down docker-build docker-train db-up db-down db-psql
 
 data:            ## download + clean + split the dataset
 	$(PY) -m tickettriage.data
@@ -35,6 +35,9 @@ api:             ## run the prediction API locally (http://localhost:8000/docs)
 
 load-vectors:    ## load the dataset's vectors into Postgres (ops.samples)
 	$(PY) -m tickettriage.load_vectors
+
+etl:             ## load new predictions from ops into the warehouse (dw star schema)
+	$(PY) -m tickettriage.warehouse
 
 publish-model:   ## upload the trained model to S3 (needs S3_BUCKET in .env)
 	$(PY) -m tickettriage.model_store publish

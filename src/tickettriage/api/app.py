@@ -35,6 +35,10 @@ log = logging.getLogger("tickettriage.api")
 
 class PredictRequest(BaseModel):
     text: str = Field(min_length=1, max_length=2000, examples=["Where is my refund?"])
+    # Optional tag for simulated traffic (the replay job); live tickets leave it out.
+    batch_id: str | None = Field(
+        default=None, max_length=64, pattern=r"^[A-Za-z0-9_.:-]+$", examples=[None]
+    )
 
     @field_validator("text")
     @classmethod
@@ -157,6 +161,7 @@ def create_app(settings: Settings | None = None, predictor=None, repo=None) -> F
                 auto_routed=auto_routed,
                 model_version=p.version,
                 latency_ms=latency * 1000,
+                batch_id=req.batch_id,
             )
             logged = True
         except Exception:  # noqa: BLE001 - a logging problem must not break the answer

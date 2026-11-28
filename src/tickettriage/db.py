@@ -56,6 +56,9 @@ CREATE TABLE IF NOT EXISTS ops.predictions (
     latency_ms       real
 );
 CREATE INDEX IF NOT EXISTS predictions_created_idx ON ops.predictions (created_at);
+-- Week 3: which traffic batch a prediction belongs to (NULL = live traffic).
+-- ADD COLUMN IF NOT EXISTS upgrades a week-2 database in place.
+ALTER TABLE ops.predictions ADD COLUMN IF NOT EXISTS batch_id text;
 """
 
 INSERT_SAMPLE_SQL = """
@@ -160,13 +163,15 @@ class Repository:
         auto_routed: bool,
         model_version: str,
         latency_ms: float,
+        batch_id: str | None = None,
     ) -> int:
         with self._pool.connection() as conn:
             row = conn.execute(
                 "INSERT INTO ops.predictions "
                 "(text, embedding, predicted_intent, confidence, auto_routed, model_version, "
-                "latency_ms) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
-                (text, embedding, intent, confidence, auto_routed, model_version, latency_ms),
+                "latency_ms, batch_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                (text, embedding, intent, confidence, auto_routed, model_version, latency_ms,
+                 batch_id),
             ).fetchone()
         return int(row[0])
 
