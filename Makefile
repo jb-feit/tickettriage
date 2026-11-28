@@ -1,5 +1,8 @@
-# Run these inside your activated virtualenv (see README quickstart).
-PY ?= python
+# Uses the project's .venv if it exists (activated or not), otherwise `python` on PATH.
+# Tools are started as `python -m <tool>`: no reliance on PATH or on .exe launchers
+# (Windows Application Control can block freshly installed ones).
+VENV_PY := $(firstword $(wildcard .venv/Scripts/python.exe .venv/bin/python))
+PY ?= $(if $(VENV_PY),$(VENV_PY),python)
 export PYTHONPATH := $(CURDIR)/src
 
 .PHONY: data embed train all test lint check-bedrock notebook dashboard api load-vectors publish-model up down docker-build docker-train db-up db-down db-psql
@@ -22,10 +25,10 @@ lint:
 	$(PY) -m ruff check .
 
 notebook:        ## open the step-by-step exploration notebook
-	jupyter lab notebooks/
+	$(PY) -m jupyterlab notebooks/
 
 dashboard:       ## local data + model explorer in the browser
-	streamlit run dashboard/app.py
+	$(PY) -m streamlit run dashboard/app.py
 
 api:             ## run the prediction API locally (http://localhost:8000/docs)
 	$(PY) -m uvicorn --factory tickettriage.api.app:create_app --reload
