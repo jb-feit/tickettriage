@@ -61,6 +61,27 @@ CREATE INDEX IF NOT EXISTS predictions_created_idx ON ops.predictions (created_a
 ALTER TABLE ops.predictions ADD COLUMN IF NOT EXISTS batch_id text;
 """
 
+# Simulation bookkeeping, written by the replay job (never by the api). Kept in its own
+# constant because the warehouse ETL also needs these tables to exist.
+REPLAY_SQL = """
+CREATE SCHEMA IF NOT EXISTS ops;
+-- one row per replayed batch: how much drift it was built with
+CREATE TABLE IF NOT EXISTS ops.replay_batches (
+    batch_id     text PRIMARY KEY,
+    future_share real NOT NULL,      -- planned share of tickets from unseen intents
+    style_level  real NOT NULL,      -- 0 = original wording ... 1 = heavily perturbed
+    n_tickets    integer NOT NULL,
+    seed         integer NOT NULL,
+    created_at   timestamptz NOT NULL DEFAULT now()
+);
+-- ground truth for replayed predictions (live traffic has none)
+CREATE TABLE IF NOT EXISTS ops.replay_truth (
+    prediction_id bigint PRIMARY KEY,
+    true_intent   text NOT NULL,
+    original_text text NOT NULL      -- the dataset text before perturbation
+);
+"""
+
 INSERT_SAMPLE_SQL = """
 INSERT INTO ops.samples (split, text, intent, origin, embedding)
 VALUES (%s, %s, %s, %s, %s)
@@ -101,6 +122,7 @@ def ensure_schema(url: str, dim: int) -> None:
         raise ValueError(f"dim must be a positive integer, got {dim!r}")
     with psycopg.connect(url, autocommit=True, connect_timeout=5) as conn:
         conn.execute(SCHEMA_SQL.format(dim=dim))
+        conn.execute(REPLAY_SQL)
         for table in ("ops.samples", "ops.predictions"):
             existing = _existing_dim(conn, table)
             if existing != dim:
@@ -181,8 +203,32 @@ class Repository:
             with conn.cursor() as cur:
                 cur.executemany(INSERT_SAMPLE_SQL, list(rows))
 
+    def record_batch(
+        self, batch_id: str, future_share: float, style_level: float, n_tickets: int, seed: int
+    ) -> None:
+        with self._pool.connection() as conn:
+            conn.execute(
+                "INSERT INTO ops.replay_batches "
+                "(batch_id, future_share, style_level, n_tickets, seed) "
+                "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (batch_id) DO NOTHING",
+                (batch_id, future_share, style_level, n_tickets, seed),
+            )
+
+    def add_truth(self, rows: Iterable[Sequence]) -> None:
+        """rows: (prediction_id, true_intent, original_text)."""
+        with self._pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.executemany(
+                    "INSERT INTO ops.replay_truth (prediction_id, true_intent, original_text) "
+                    "VALUES (%s, %s, %s) ON CONFLICT (prediction_id) DO NOTHING",
+                    list(rows),
+                )
+
     def count(self, table: str) -> int:
-        if table not in {"ops.samples", "ops.predictions", "ops.model_versions"}:
+        if table not in {
+            "ops.samples", "ops.predictions", "ops.model_versions",
+            "ops.replay_batches", "ops.replay_truth",
+        }:
             raise ValueError(f"unknown table {table!r}")
         with self._pool.connection() as conn:
             return int(conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0])

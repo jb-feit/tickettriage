@@ -37,6 +37,7 @@ from collections.abc import Mapping
 
 import psycopg
 
+from tickettriage import db
 from tickettriage.config import Settings, get_settings
 
 DW_SCHEMA_SQL = """
@@ -70,6 +71,10 @@ CREATE TABLE IF NOT EXISTS dw.dim_model_version (
     test_accuracy real,
     test_macro_f1 real
 );
+-- the model's expected behaviour on the frozen test set: the reference live traffic is
+-- compared against (a drop in auto-route rate means little without knowing the normal value)
+ALTER TABLE dw.dim_model_version ADD COLUMN IF NOT EXISTS test_auto_route_rate real;
+ALTER TABLE dw.dim_model_version ADD COLUMN IF NOT EXISTS test_mean_confidence real;
 
 CREATE TABLE IF NOT EXISTS dw.dim_batch (
     batch_key  serial PRIMARY KEY,
@@ -78,6 +83,9 @@ CREATE TABLE IF NOT EXISTS dw.dim_batch (
     first_seen timestamptz,
     last_seen  timestamptz
 );
+-- how much drift a replay batch was built with (NULL for live traffic)
+ALTER TABLE dw.dim_batch ADD COLUMN IF NOT EXISTS future_share real;
+ALTER TABLE dw.dim_batch ADD COLUMN IF NOT EXISTS style_level real;
 
 CREATE TABLE IF NOT EXISTS dw.fact_prediction (
     prediction_id        bigint PRIMARY KEY,  -- degenerate dimension: id in ops.predictions
@@ -103,7 +111,10 @@ CREATE TABLE IF NOT EXISTS dw.etl_runs (
 );
 
 -- KPI views: what the dashboard reads. accuracy is NULL until ground truth is known.
-CREATE OR REPLACE VIEW dw.v_daily_kpis AS
+-- Views hold no data, so they are dropped and recreated (lets their columns change).
+DROP VIEW IF EXISTS dw.v_daily_kpis, dw.v_batch_kpis, dw.v_intent_mix;
+
+CREATE VIEW dw.v_daily_kpis AS
 SELECT d.full_date,
        m.version                                              AS model_version,
        count(*)                                               AS tickets,
@@ -117,21 +128,35 @@ JOIN dw.dim_date d          USING (date_key)
 JOIN dw.dim_model_version m USING (model_key)
 GROUP BY d.full_date, m.version;
 
-CREATE OR REPLACE VIEW dw.v_batch_kpis AS
+CREATE VIEW dw.v_batch_kpis AS
 SELECT b.batch_id,
        b.source,
        min(f.created_at)                                      AS started,
        count(*)                                               AS tickets,
-       avg(f.auto_routed::int)::real                          AS auto_route_rate,
-       avg(f.confidence)::real                                AS mean_confidence,
+       b.future_share,                                        -- planned drift
+       b.style_level,
+       avg((ti.intent_role = 'future')::int)::real            AS share_unseen_intents,
+       count(f.true_intent_key)                               AS tickets_with_truth,
        avg((f.predicted_intent_key = f.true_intent_key)::int)::real AS accuracy,
-       avg((ti.intent_role = 'future')::int)::real            AS share_unseen_intents
+       -- accuracy on intents the model knows: isolates the effect of wording drift,
+       -- because unseen-intent tickets are always wrong
+       avg((f.predicted_intent_key = f.true_intent_key)::int)
+           FILTER (WHERE ti.intent_role = 'launch')::real     AS accuracy_known_intents,
+       avg(f.confidence)::real                                AS mean_confidence,
+       avg(f.auto_routed::int)::real                          AS auto_route_rate,
+       -- among auto-routed tickets, how many were right (the cost of a wrong auto-route)
+       avg((f.predicted_intent_key = f.true_intent_key)::int)
+           FILTER (WHERE f.auto_routed)::real                 AS accuracy_when_auto_routed,
+       min(m.version)                                         AS model_version,
+       min(m.test_auto_route_rate)                            AS reference_auto_route_rate,
+       min(m.test_mean_confidence)                            AS reference_mean_confidence
 FROM dw.fact_prediction f
-JOIN dw.dim_batch b       USING (batch_key)
+JOIN dw.dim_batch b          USING (batch_key)
+JOIN dw.dim_model_version m  USING (model_key)
 LEFT JOIN dw.dim_intent ti ON ti.intent_key = f.true_intent_key
-GROUP BY b.batch_id, b.source;
+GROUP BY b.batch_id, b.source, b.future_share, b.style_level;
 
-CREATE OR REPLACE VIEW dw.v_intent_mix AS
+CREATE VIEW dw.v_intent_mix AS
 SELECT d.full_date,
        i.intent_name                                          AS predicted_intent,
        i.intent_role,
@@ -166,13 +191,23 @@ ON CONFLICT (intent_name) DO NOTHING
 
 _LOAD_MODELS = """
 INSERT INTO dw.dim_model_version
-       (version, embedding_tag, registered_at, n_classes, test_accuracy, test_macro_f1)
+       (version, embedding_tag, registered_at, n_classes, test_accuracy, test_macro_f1,
+        test_auto_route_rate, test_mean_confidence)
 SELECT version, embedding_tag, created_at,
        (metrics->>'n_classes')::int,
        (metrics->'test'->>'accuracy')::real,
-       (metrics->'test'->>'macro_f1')::real
+       (metrics->'test'->>'macro_f1')::real,
+       (metrics->'test'->>'auto_route_rate')::real,
+       (metrics->'test'->>'mean_confidence')::real
 FROM ops.model_versions
-ON CONFLICT (version) DO NOTHING;
+ON CONFLICT (version) DO UPDATE SET            -- fills rows created before these columns existed
+    embedding_tag        = coalesce(dw.dim_model_version.embedding_tag, EXCLUDED.embedding_tag),
+    registered_at        = coalesce(dw.dim_model_version.registered_at, EXCLUDED.registered_at),
+    n_classes            = coalesce(dw.dim_model_version.n_classes, EXCLUDED.n_classes),
+    test_accuracy        = coalesce(dw.dim_model_version.test_accuracy, EXCLUDED.test_accuracy),
+    test_macro_f1        = coalesce(dw.dim_model_version.test_macro_f1, EXCLUDED.test_macro_f1),
+    test_auto_route_rate = EXCLUDED.test_auto_route_rate,
+    test_mean_confidence = EXCLUDED.test_mean_confidence;
 
 -- a version that was never registered still gets a row, so no fact is ever dropped
 INSERT INTO dw.dim_model_version (version)
@@ -197,7 +232,27 @@ SELECT batch_id, CASE WHEN batch_id = 'live' THEN 'live' ELSE 'replay' END,
 FROM new_preds GROUP BY batch_id
 ON CONFLICT (batch_id) DO UPDATE
    SET first_seen = least(dw.dim_batch.first_seen, EXCLUDED.first_seen),
-       last_seen  = greatest(dw.dim_batch.last_seen, EXCLUDED.last_seen)
+       last_seen  = greatest(dw.dim_batch.last_seen, EXCLUDED.last_seen);
+
+-- drift settings of replayed batches (written by the replay job)
+UPDATE dw.dim_batch b
+   SET future_share = r.future_share, style_level = r.style_level
+  FROM ops.replay_batches r
+ WHERE r.batch_id = b.batch_id AND b.future_share IS NULL;
+"""
+
+# Ground truth may arrive after a fact was loaded, so this looks at every fact still missing it,
+# not only the new ones.
+_LOAD_TRUTH = """
+INSERT INTO dw.dim_intent (intent_name)
+SELECT DISTINCT true_intent FROM ops.replay_truth
+ON CONFLICT (intent_name) DO NOTHING;
+
+UPDATE dw.fact_prediction f
+   SET true_intent_key = i.intent_key
+  FROM ops.replay_truth t
+  JOIN dw.dim_intent i ON i.intent_name = t.true_intent
+ WHERE t.prediction_id = f.prediction_id AND f.true_intent_key IS NULL;
 """
 
 _LOAD_FACTS = """
@@ -217,6 +272,7 @@ ON CONFLICT (prediction_id) DO NOTHING
 def ensure_warehouse(url: str) -> None:
     """Create the dw tables and views. Safe to run every time."""
     with psycopg.connect(url, autocommit=True, connect_timeout=5) as conn:
+        conn.execute(db.REPLAY_SQL)  # the ETL reads ops.replay_*, even before any replay ran
         conn.execute(DW_SCHEMA_SQL)
 
 
@@ -252,6 +308,7 @@ def run_etl(url: str, roles: Mapping[str, str] | None = None, rebuild: bool = Fa
             for step in (_LOAD_INTENTS, _LOAD_MODELS, _LOAD_DATES, _LOAD_BATCHES):
                 conn.execute(step)
             loaded = conn.execute(_LOAD_FACTS).rowcount
+            conn.execute(_LOAD_TRUTH)
             conn.execute(
                 "INSERT INTO dw.etl_runs (started_at, rows_loaded) VALUES (%s, %s)",
                 (started, loaded),
