@@ -83,10 +83,8 @@ def test_invalid_input_is_rejected(settings, payload):
 def test_logging_failure_does_not_break_the_answer(settings):
     with make_client(settings, repo=FakeRepo(fail_logging=True)) as client:
         r = client.post("/predict", json={"text": "refund please"})
-        metrics = client.get("/metrics").text
     assert r.status_code == 200
     assert r.json()["logged"] is False and r.json()["prediction_id"] is None
-    assert "tickettriage_log_failures_total 1.0" in metrics
 
 
 def test_ready_reflects_database_health(settings):
@@ -106,13 +104,10 @@ def test_api_key_is_enforced_when_configured(settings):
         assert client.get("/health").status_code == 200  # probes need no key
 
 
-def test_metrics_endpoint_counts_predictions(settings):
+def test_no_prometheus_endpoint(settings):
+    # decided: monitoring lives in the warehouse + drift check, not in Prometheus
     with make_client(settings) as client:
-        client.post("/predict", json={"text": "hello"})
-        text = client.get("/metrics").text
-    assert 'tickettriage_predictions_total{auto_routed="true",intent="get_refund"} 1.0' in text
-    assert 'tickettriage_model_info{version="baseline-test1234"} 1.0' in text
-    assert "tickettriage_predict_latency_seconds_count 1.0" in text
+        assert client.get("/metrics").status_code == 404
 
 
 def test_predict_passes_batch_id_and_rejects_bad_ones(settings):
@@ -123,3 +118,32 @@ def test_predict_passes_batch_id_and_rejects_bad_ones(settings):
         bad = client.post("/predict", json={"text": "hi", "batch_id": "bad id;"})
     assert ok.status_code == 200 and bad.status_code == 422
     assert [r["batch_id"] for r in repo.rows] == [None, "replay-001"]
+
+
+def test_admin_reload_swaps_model_and_registers_it(settings):
+    class NewPredictor(FakePredictor):
+        version = "retrain-new12345"
+
+    registered = []
+
+    class Repo(FakeRepo):
+        def register_model(self, version, tag, metrics):
+            registered.append(version)
+
+    new = NewPredictor()
+    new.metrics = None
+    app = create_app(settings, FakePredictor(), Repo(), loader=lambda current: new)
+    with TestClient(app) as client:
+        assert client.get("/model").json()["version"] == "baseline-test1234"
+        body = client.post("/admin/reload").json()
+        assert body == {"reloaded": True, "previous": "baseline-test1234",
+                        "version": "retrain-new12345"}
+        assert client.get("/model").json()["version"] == "retrain-new12345"
+        assert client.post("/admin/reload").json()["reloaded"] is False   # already current
+        assert client.get("/ready").json()["model_version"] == "retrain-new12345"
+    assert registered == ["retrain-new12345"]
+
+
+def test_admin_reload_needs_the_api_key(settings):
+    with make_client(settings, api_key="secret") as client:
+        assert client.post("/admin/reload").status_code == 401

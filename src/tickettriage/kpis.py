@@ -80,6 +80,27 @@ def drift_checks(url: str) -> pd.DataFrame:
     return _frame(url, "SELECT * FROM dw.v_latest_drift_check ORDER BY checked_at")
 
 
+MODEL_EVALS_SQL = """
+SELECT e.evaluated_at, e.round_id, e.strategy, e.labels_added, e.labeler, e.label_accuracy,
+       cur.version AS current_version, cand.version AS candidate_version,
+       e.current_test_macro_f1, e.candidate_test_macro_f1,
+       e.current_holdout_accuracy, e.candidate_holdout_accuracy,
+       e.worst_intent, e.worst_intent_f1_drop, e.decision, e.reasons
+FROM dw.fact_model_eval e
+JOIN dw.dim_model_version cand ON cand.model_key = e.candidate_model_key
+JOIN dw.dim_model_version cur  ON cur.model_key  = e.current_model_key
+ORDER BY e.evaluated_at
+"""
+
+
+def model_evals(url: str) -> pd.DataFrame:
+    """Every evaluation-gate decision (empty frame if no retraining round ran yet)."""
+    with psycopg.connect(url, connect_timeout=5) as conn:
+        if conn.execute("SELECT to_regclass('dw.fact_model_eval')").fetchone()[0] is None:
+            return pd.DataFrame()
+    return _frame(url, MODEL_EVALS_SQL)
+
+
 def etl_runs(url: str, limit: int = 10) -> pd.DataFrame:
     return _frame(
         url, "SELECT * FROM dw.etl_runs ORDER BY run_id DESC LIMIT %(n)s", {"n": limit}

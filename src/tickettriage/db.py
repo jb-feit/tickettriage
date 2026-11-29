@@ -74,6 +74,15 @@ CREATE TABLE IF NOT EXISTS ops.replay_batches (
     seed         integer NOT NULL,
     created_at   timestamptz NOT NULL DEFAULT now()
 );
+-- labels bought for retraining: one row per labeled prediction (week 4)
+CREATE TABLE IF NOT EXISTS ops.labels (
+    prediction_id bigint PRIMARY KEY,
+    intent        text NOT NULL,      -- the label (may be wrong: weak label)
+    labeler       text NOT NULL,      -- e.g. simulated(error=0.10) or bedrock:<model id>
+    strategy      text NOT NULL,      -- how the ticket was selected
+    round_id      text NOT NULL,      -- which retraining round bought it
+    created_at    timestamptz NOT NULL DEFAULT now()
+);
 -- ground truth for replayed predictions (live traffic has none)
 CREATE TABLE IF NOT EXISTS ops.replay_truth (
     prediction_id bigint PRIMARY KEY,
@@ -87,6 +96,11 @@ INSERT INTO ops.samples (split, text, intent, origin, embedding)
 VALUES (%s, %s, %s, %s, %s)
 ON CONFLICT (split, md5(text)) DO NOTHING
 """
+
+
+def as_array(v) -> np.ndarray:
+    """A vector read from Postgres as float32 numpy (newer pgvector returns a Vector object)."""
+    return np.asarray(v.to_numpy() if hasattr(v, "to_numpy") else v, dtype=np.float32)
 
 
 class SchemaMismatch(RuntimeError):

@@ -308,6 +308,8 @@ def page_monitoring():
                     "mean_confidence", "auto_route_rate", "model_version"]
             st.dataframe(df[cols], width="stretch", hide_index=True)
 
+    _retraining_section()
+
     with st.expander("Daily KPIs (live and replayed traffic)"):
         st.dataframe(_kpi("daily_kpis"), width="stretch", hide_index=True)
     with st.expander("Model versions"):
@@ -357,6 +359,31 @@ def _drift_section(df: pd.DataFrame):
 
     table = merged[["batch_id", "tickets", "confidence_psi", "intent_psi", "status", "reasons"]]
     table = table.assign(status=table["status"].map(lambda v: STATUS_LABEL.get(v, v)))
+    st.dataframe(table, width="stretch", hide_index=True)
+
+
+def _retraining_section():
+    """Evaluation-gate decisions (dw.fact_model_eval): what each retraining round achieved."""
+    st.subheader("Retraining rounds (evaluation gate)")
+    evals = _kpi("model_evals")
+    if evals.empty:
+        st.info("No retraining round yet. After a drift check says retrain: `make retrain`.")
+        return
+    last = evals.iloc[-1]
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Last decision", "✅ promoted" if last["decision"] == "promoted" else "⛔ rejected")
+    k2.metric("Unseen-intent holdout accuracy", f"{last['candidate_holdout_accuracy']:.1%}",
+              _pp(last["candidate_holdout_accuracy"], last["current_holdout_accuracy"]),
+              help="candidate vs. the model it would replace; ground truth, never labeled")
+    k3.metric("Frozen test macro-F1", f"{last['candidate_test_macro_f1']:.4f}",
+              f"{last['candidate_test_macro_f1'] - last['current_test_macro_f1']:+.4f}",
+              help="known intents; must not get worse")
+    k4.metric("Label accuracy", "-" if pd.isna(last["label_accuracy"])
+              else f"{last['label_accuracy']:.1%}",
+              help=f"share of labels equal to the truth; labeler: {last['labeler']}")
+    st.caption(f"Reasons: {last['reasons']}")
+    table = evals.assign(decision=evals["decision"].map(
+        {"promoted": "✅ promoted", "rejected": "⛔ rejected"}))
     st.dataframe(table, width="stretch", hide_index=True)
 
 

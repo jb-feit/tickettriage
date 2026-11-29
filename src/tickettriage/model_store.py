@@ -34,13 +34,63 @@ class ModelRef:
     metrics: dict | None = None
 
 
-def file_version(path: Path) -> str:
+def file_version(path: Path, prefix: str = "baseline") -> str:
     """Stable id derived from the model file's content: same file, same version."""
-    return "baseline-" + hashlib.sha1(path.read_bytes()).hexdigest()[:8]
+    return f"{prefix}-" + hashlib.sha1(path.read_bytes()).hexdigest()[:8]
 
 
 def local_model_path(s: Settings) -> Path:
     return s.artifacts_dir / "baseline" / embedding_tag(s) / "model.joblib"
+
+
+# --- local registry: retrained models ------------------------------------------------------
+# artifacts/registry/<embedding-tag>/<version>/model.joblib + metrics.json
+# artifacts/registry/<embedding-tag>/current.json     {"version", "metrics"}
+# Same shape as the S3 layout, so promoting to S3 later is the same idea with a bucket.
+def registry_dir(s: Settings) -> Path:
+    return s.artifacts_dir / "registry" / embedding_tag(s)
+
+
+def save_candidate(s: Settings, bundle: dict, metrics: dict, prefix: str = "retrain") -> ModelRef:
+    """Store a newly trained model in the registry (not yet serving). Returns its ref."""
+    tmp = registry_dir(s) / "_incoming" / "model.joblib"
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(bundle, tmp)
+    version = file_version(tmp, prefix)
+    target = registry_dir(s) / version / "model.joblib"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp.replace(target)
+    (target.parent / "metrics.json").write_text(json.dumps(metrics, indent=2))
+    return ModelRef(version, target, embedding_tag(s), metrics)
+
+
+def promote_local(s: Settings, version: str) -> None:
+    """Make a registry version the one the api serves (atomic pointer swap)."""
+    model_dir = registry_dir(s) / version
+    if not (model_dir / "model.joblib").exists():
+        raise ModelNotFound(f"{version} is not in {registry_dir(s)}")
+    metrics_file = model_dir / "metrics.json"
+    metrics = json.loads(metrics_file.read_text()) if metrics_file.exists() else None
+    pointer = registry_dir(s) / "current.json"
+    tmp = pointer.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"version": version, "metrics": metrics}))
+    tmp.replace(pointer)  # readers see the old or the new pointer, never half a file
+
+
+def _local_ref(s: Settings) -> ModelRef:
+    """The registry's current model if one was promoted, otherwise the week-1 baseline."""
+    tag = embedding_tag(s)
+    pointer = registry_dir(s) / "current.json"
+    if pointer.exists():
+        current = json.loads(pointer.read_text())
+        path = registry_dir(s) / current["version"] / "model.joblib"
+        return ModelRef(current["version"], path, tag, current.get("metrics"))
+    path = local_model_path(s)
+    if not path.exists():
+        raise ModelNotFound(f"{path} not found. Run: python -m tickettriage.train")
+    metrics_file = path.parent / "metrics.json"
+    metrics = json.loads(metrics_file.read_text()) if metrics_file.exists() else None
+    return ModelRef(file_version(path), path, tag, metrics)
 
 
 def _client(s: Settings):
@@ -81,12 +131,7 @@ def resolve(s: Settings, client=None, cache_dir: Path | None = None) -> ModelRef
     """Find the model this service should run, downloading it first when it is in S3."""
     tag = embedding_tag(s)
     if s.model_source == "local":
-        path = local_model_path(s)
-        if not path.exists():
-            raise ModelNotFound(f"{path} not found. Run: python -m tickettriage.train")
-        metrics_file = path.parent / "metrics.json"
-        metrics = json.loads(metrics_file.read_text()) if metrics_file.exists() else None
-        return ModelRef(file_version(path), path, tag, metrics)
+        return _local_ref(s)
 
     if s.model_source != "s3":
         raise ValueError(f"MODEL_SOURCE must be 'local' or 's3', got {s.model_source!r}")

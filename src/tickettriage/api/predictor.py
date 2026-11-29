@@ -45,7 +45,7 @@ class Predictor:
         return Prediction(intent=top[0][0], confidence=top[0][1], top=top, embedding=vec)
 
 
-def build_predictor(s: Settings) -> Predictor:
+def build_predictor(s: Settings, embedder=None) -> Predictor:
     """Load the current model and the embedder, and check they belong together.
 
     Vectors from different embedding models must never be mixed, so a model trained on one
@@ -58,5 +58,5 @@ def build_predictor(s: Settings) -> Predictor:
             f"The model was trained with embeddings '{bundle['embedding_tag']}' but this service "
             f"is configured for '{embedding_tag(s)}'. Check EMBEDDING_BACKEND."
         )
-    embedder = get_embedder(s)
+    embedder = embedder or get_embedder(s)  # reuse on reload: only the classifier changes
     return Predictor(embedder, bundle, ref.version, s.auto_route_threshold, ref.metrics)

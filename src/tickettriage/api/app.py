@@ -5,7 +5,7 @@ Endpoints
   GET  /ready    model loaded and database reachable (what a load balancer should check)
   GET  /model    which model version is serving
   POST /predict  classify a ticket, log it, return intent + confidence
-  GET  /metrics  Prometheus metrics
+  POST /admin/reload  switch to the model the registry points to (no restart)
 
 Run locally:  python -m uvicorn --factory tickettriage.api.app:create_app --reload
 """
@@ -18,14 +18,6 @@ import time
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
-from prometheus_client import (
-    CONTENT_TYPE_LATEST,
-    CollectorRegistry,
-    Counter,
-    Gauge,
-    Histogram,
-    generate_latest,
-)
 from pydantic import BaseModel, Field, field_validator
 
 from tickettriage.config import Settings, get_settings
@@ -78,29 +70,16 @@ def build_runtime(s: Settings):
     return predictor, repo
 
 
-def create_app(settings: Settings | None = None, predictor=None, repo=None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None, predictor=None, repo=None, loader=None
+) -> FastAPI:
+    """loader(current_predictor) -> predictor: how /admin/reload loads the current model."""
     s = settings or get_settings()
+    if loader is None:
+        def loader(current):
+            from tickettriage.api.predictor import build_predictor
 
-    registry = CollectorRegistry()
-    predictions_total = Counter(
-        "tickettriage_predictions_total", "Predictions served", ["intent", "auto_routed"],
-        registry=registry,
-    )
-    confidence_hist = Histogram(
-        "tickettriage_prediction_confidence", "Model confidence of served predictions",
-        buckets=[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.99, 1.0], registry=registry,
-    )
-    latency_hist = Histogram(
-        "tickettriage_predict_latency_seconds", "Time spent in /predict", registry=registry
-    )
-    log_failures = Counter(
-        "tickettriage_log_failures_total", "Predictions that could not be logged to the database",
-        registry=registry,
-    )
-    model_info = Gauge(
-        "tickettriage_model_info", "1 for the model version currently serving", ["version"],
-        registry=registry,
-    )
+            return build_predictor(s, embedder=current.embedder)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -109,7 +88,6 @@ def create_app(settings: Settings | None = None, predictor=None, repo=None) -> F
             app.state.predictor, app.state.repo = build_runtime(s)
         else:
             app.state.predictor, app.state.repo = predictor, repo
-        model_info.labels(version=app.state.predictor.version).set(1)
         log.info("serving model %s", app.state.predictor.version)
         yield
         close = getattr(app.state.repo, "close", None)
@@ -165,12 +143,8 @@ def create_app(settings: Settings | None = None, predictor=None, repo=None) -> F
             )
             logged = True
         except Exception:  # noqa: BLE001 - a logging problem must not break the answer
-            log_failures.inc()
             log.exception("could not log prediction")
 
-        predictions_total.labels(intent=pred.intent, auto_routed=str(auto_routed).lower()).inc()
-        confidence_hist.observe(pred.confidence)
-        latency_hist.observe(latency)
         return PredictResponse(
             prediction_id=prediction_id,
             intent=pred.intent,
@@ -182,8 +156,20 @@ def create_app(settings: Settings | None = None, predictor=None, repo=None) -> F
             logged=logged,
         )
 
-    @app.get("/metrics")
-    def metrics() -> Response:
-        return Response(generate_latest(registry), media_type=CONTENT_TYPE_LATEST)
+    @app.post("/admin/reload", dependencies=[Depends(require_api_key)])
+    def reload_model() -> dict:
+        """Load the model the registry currently points to, without a restart.
+
+        Called by the retraining job after a promotion. Requests in flight keep the old model;
+        the swap is a single assignment, so every request sees one complete model.
+        """
+        old = app.state.predictor
+        new = loader(old)
+        if new.version == old.version:
+            return {"reloaded": False, "version": old.version}
+        app.state.repo.register_model(new.version, new.embedding_tag, new.metrics)
+        app.state.predictor = new
+        log.info("reloaded: %s -> %s", old.version, new.version)
+        return {"reloaded": True, "previous": old.version, "version": new.version}
 
     return app

@@ -76,3 +76,22 @@ def test_s3_without_published_model_gives_clear_error(settings):
 def test_publish_requires_bucket(settings, trained):
     with pytest.raises(ValueError, match="S3_BUCKET"):
         model_store.publish(settings, client=FakeS3())
+
+
+def test_registry_candidate_is_not_served_until_promoted(settings, trained):
+    baseline = model_store.resolve(settings)
+    cand = model_store.save_candidate(
+        settings, {"model": "fake", "embedding_tag": embedding_tag(settings)}, {"test": {}}
+    )
+    assert cand.version.startswith("retrain-") and cand.path.exists()
+    assert model_store.resolve(settings).version == baseline.version   # still the baseline
+
+    model_store.promote_local(settings, cand.version)
+    served = model_store.resolve(settings)
+    assert served.version == cand.version and served.metrics == {"test": {}}
+    assert joblib.load(served.path)["model"] == "fake"
+
+
+def test_promote_unknown_version_fails(settings, trained):
+    with pytest.raises(model_store.ModelNotFound):
+        model_store.promote_local(settings, "retrain-nope")

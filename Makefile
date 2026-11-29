@@ -5,7 +5,9 @@ VENV_PY := $(firstword $(wildcard .venv/Scripts/python.exe .venv/bin/python))
 PY ?= $(if $(VENV_PY),$(VENV_PY),python)
 export PYTHONPATH := $(CURDIR)/src
 
-.PHONY: data embed train all test lint check-bedrock notebook dashboard api load-vectors etl replay drift-check publish-model up down docker-build docker-train db-up db-down db-psql
+# Extra arguments for any pipeline job: make retrain ARGS="--strategy novelty --budget 200"
+
+.PHONY: data embed train all test lint check-bedrock notebook dashboard api load-vectors etl replay drift-check retrain publish-model up down docker-build docker-train db-up db-down db-psql
 
 data:            ## download + clean + split the dataset
 	$(PY) -m tickettriage.data
@@ -34,16 +36,19 @@ api:             ## run the prediction API locally (http://localhost:8000/docs)
 	$(PY) -m uvicorn --factory tickettriage.api.app:create_app --reload
 
 load-vectors:    ## load the dataset's vectors into Postgres (ops.samples)
-	$(PY) -m tickettriage.load_vectors
+	$(PY) -m tickettriage.load_vectors $(ARGS)
 
 etl:             ## load new predictions from ops into the warehouse (dw star schema)
-	$(PY) -m tickettriage.warehouse
+	$(PY) -m tickettriage.warehouse $(ARGS)
 
 replay:          ## send stream/future tickets through the running api with growing drift
-	$(PY) -m tickettriage.replay
+	$(PY) -m tickettriage.replay $(ARGS)
 
 drift-check:     ## ETL, reference for the current model, PSI + trigger for batches with new traffic
-	$(PY) -m tickettriage.monitoring
+	$(PY) -m tickettriage.monitoring $(ARGS)
+
+retrain:         ## only if the newest batch says retrain: select, label, train, gate, promote, reload
+	$(PY) -m tickettriage.retrain --only-if-triggered $(ARGS)
 
 publish-model:   ## upload the trained model to S3 (needs S3_BUCKET in .env)
 	$(PY) -m tickettriage.model_store publish

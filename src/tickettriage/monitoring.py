@@ -12,6 +12,9 @@ them.
    Rule of thumb: < 0.1 stable, 0.1-0.2 moderate shift, > 0.2 significant shift.
    Computed twice: on the confidence distribution and on the predicted-intent mix.
 3. Trigger: compare against thresholds -> status ok / warning / retrain, with the reasons.
+   Only performance signals (confidence PSI, auto-route drop) can say "retrain". The
+   intent-mix PSI only warns: a different mix of requests is not a model failure, and after
+   a retrained model learns new intents the mix moves away from the old reference on purpose.
 4. Every check is a row in dw.fact_drift_check (grain: one check of one batch x model), so the
    history of decisions stays auditable. dw.v_latest_drift_check shows the newest per batch.
 
@@ -140,11 +143,16 @@ def decide(
         return "no_reference", ["no reference for this model version"]
 
     retrain, warning = [], []
-    for name, value in (("confidence PSI", confidence_psi), ("intent-mix PSI", intent_psi)):
-        if value > t.psi_retrain:
-            retrain.append(f"{name} {value:.3f} > {t.psi_retrain}")
-        elif value > t.psi_warning:
-            warning.append(f"{name} {value:.3f} > {t.psi_warning}")
+    # performance signal: the model is less sure than it was on its test set -> may retrain
+    if confidence_psi > t.psi_retrain:
+        retrain.append(f"confidence PSI {confidence_psi:.3f} > {t.psi_retrain}")
+    elif confidence_psi > t.psi_warning:
+        warning.append(f"confidence PSI {confidence_psi:.3f} > {t.psi_warning}")
+    # composition signal: customers ask about different things. Worth a look, but not a
+    # model problem by itself (a retrained model that learned new intents shifts the mix
+    # on purpose), so it can only ever raise a warning.
+    if intent_psi > t.psi_warning:
+        warning.append(f"intent-mix PSI {intent_psi:.3f} > {t.psi_warning} (composition only)")
     if reference_auto_route_rate is not None:
         drop = reference_auto_route_rate - auto_route_rate
         if drop > t.auto_route_drop_retrain:

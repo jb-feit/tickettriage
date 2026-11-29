@@ -40,6 +40,11 @@ def test_decide_statuses():
     assert status == "retrain" and "auto-route" in reasons[0]
 
 
+def test_intent_mix_alone_never_triggers_retraining():
+    status, reasons = decide(100, 0.95, 0.95, 0.02, 2.5, Thresholds())  # huge mix shift only
+    assert status == "warning" and "composition only" in reasons[0]
+
+
 # --- against Postgres --------------------------------------------------------------------------
 URL = os.getenv("TEST_DATABASE_URL")
 needs_db = pytest.mark.skipif(not URL, reason="TEST_DATABASE_URL not set")
@@ -90,6 +95,12 @@ def test_reference_and_check_flag_the_drifted_batch():
     assert results["tiny"]["status"] == "insufficient_data"
     assert monitoring.check_batches(URL) == []                 # nothing new: nothing checked
     assert len(monitoring.check_batches(URL, all_batches=True)) == 3
+    # --only-if-triggered reads the NEWEST batch's status, even though every batch was checked
+    # at the same moment (the bug found in the first real run)
+    from tickettriage.retrain import latest_status
+
+    assert latest_status(URL, None) == "insufficient_data"       # 'tiny' was served last
+    assert latest_status(URL, "drifted") == "retrain"
     with psycopg.connect(URL, connect_timeout=5) as conn:
         assert conn.execute("SELECT count(*) FROM dw.fact_drift_check").fetchone()[0] == 6
         assert conn.execute("SELECT count(*) FROM dw.v_latest_drift_check").fetchone()[0] == 3
