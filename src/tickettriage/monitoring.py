@@ -12,9 +12,12 @@ them.
    Rule of thumb: < 0.1 stable, 0.1-0.2 moderate shift, > 0.2 significant shift.
    Computed twice: on the confidence distribution and on the predicted-intent mix.
 3. Trigger: compare against thresholds -> status ok / warning / retrain, with the reasons.
-   Only performance signals (confidence PSI, auto-route drop) can say "retrain". The
-   intent-mix PSI only warns: a different mix of requests is not a model failure, and after
-   a retrained model learns new intents the mix moves away from the old reference on purpose.
+   "retrain" needs a drop the business feels: the auto-route rate falls > 10 pp below the
+   model's reference, or confidence PSI > 0.2 while auto-routing already fell > 5 pp.
+   Confidence PSI alone only warns: new wording can lower confidence while the model is still
+   right. The intent-mix PSI only warns: a different mix of requests is not a model failure.
+   PSI is judged only on batches of >= 200 tickets; below that it is mostly sampling noise
+   (measured in notebooks/03: with zero drift, 75-ticket batches exceed 0.2 in ~15% of cases).
 4. Every check is a row in dw.fact_drift_check (grain: one check of one batch x model), so the
    history of decisions stays auditable. dw.v_latest_drift_check shows the newest per batch.
 
@@ -42,7 +45,8 @@ EPS = 1e-4  # stands in for an empty bucket, so ln(0) never happens
 
 @dataclass(frozen=True)
 class Thresholds:
-    min_tickets: int = 50               # fewer tickets: too noisy to judge
+    min_tickets: int = 50               # fewer tickets: too noisy to judge at all
+    min_tickets_psi: int = 200          # fewer tickets: PSI is mostly sampling noise
     psi_warning: float = 0.1
     psi_retrain: float = 0.2
     auto_route_drop_warning: float = 0.05   # 5 percentage points below the reference
@@ -136,35 +140,57 @@ def decide(
     intent_psi: float | None,
     t: Thresholds = DEFAULT_THRESHOLDS,
 ) -> tuple[str, list[str]]:
-    """The trigger rule. Returns (status, reasons). The worst signal wins."""
+    """The trigger rule. Returns (status, reasons).
+
+    retrain  needs a drop the business feels: the auto-route rate (share of tickets handled
+             without a person) falls more than auto_route_drop_retrain below the model's
+             reference, OR the confidence PSI is significant AND auto-routing already fell more
+             than auto_route_drop_warning.
+    warning  any signal moved: confidence PSI, intent-mix PSI or a small auto-route drop.
+    PSI is only judged on batches of at least min_tickets_psi tickets: on smaller ones it is
+    mostly sampling noise (with zero drift, 75-ticket batches give PSI > 0.2 in ~15% of cases).
+    """
     if tickets < t.min_tickets:
         return "insufficient_data", [f"only {tickets} tickets (< {t.min_tickets})"]
     if confidence_psi is None or intent_psi is None:
         return "no_reference", ["no reference for this model version"]
 
-    retrain, warning = [], []
-    # performance signal: the model is less sure than it was on its test set -> may retrain
-    if confidence_psi > t.psi_retrain:
-        retrain.append(f"confidence PSI {confidence_psi:.3f} > {t.psi_retrain}")
-    elif confidence_psi > t.psi_warning:
+    retrain, warning, notes = [], [], []
+    ref_rate = reference_auto_route_rate
+    drop = None if ref_rate is None else ref_rate - auto_route_rate
+    psi_judged = tickets >= t.min_tickets_psi
+    if not psi_judged:
+        notes.append(f"PSI not judged: {tickets} tickets (< {t.min_tickets_psi})")
+
+    # business signal: fewer tickets routed automatically -> more work for people
+    if drop is not None and drop > t.auto_route_drop_retrain:
+        retrain.append(f"auto-route rate {drop * 100:.1f} pp below reference")
+    elif drop is not None and drop > t.auto_route_drop_warning:
+        warning.append(f"auto-route rate {drop * 100:.1f} pp below reference")
+
+    # early signal: the model is less sure than on its test set. On its own this can be
+    # harmless (new wording the model still gets right), so it only escalates to retrain
+    # when auto-routing has already started to fall.
+    if psi_judged and confidence_psi > t.psi_retrain:
+        msg = f"confidence PSI {confidence_psi:.3f} > {t.psi_retrain}"
+        if drop is not None and drop > t.auto_route_drop_warning:
+            retrain.append(msg + " and auto-routing falling")
+        else:
+            warning.append(msg + " (auto-routing still normal)")
+    elif psi_judged and confidence_psi > t.psi_warning:
         warning.append(f"confidence PSI {confidence_psi:.3f} > {t.psi_warning}")
+
     # composition signal: customers ask about different things. Worth a look, but not a
     # model problem by itself (a retrained model that learned new intents shifts the mix
     # on purpose), so it can only ever raise a warning.
-    if intent_psi > t.psi_warning:
+    if psi_judged and intent_psi > t.psi_warning:
         warning.append(f"intent-mix PSI {intent_psi:.3f} > {t.psi_warning} (composition only)")
-    if reference_auto_route_rate is not None:
-        drop = reference_auto_route_rate - auto_route_rate
-        if drop > t.auto_route_drop_retrain:
-            retrain.append(f"auto-route rate {drop * 100:.1f} pp below reference")
-        elif drop > t.auto_route_drop_warning:
-            warning.append(f"auto-route rate {drop * 100:.1f} pp below reference")
 
     if retrain:
-        return "retrain", retrain + warning
+        return "retrain", retrain + warning + notes
     if warning:
-        return "warning", warning
-    return "ok", ["all signals within thresholds"]
+        return "warning", warning + notes
+    return "ok", ["all signals within thresholds"] + notes
 
 
 # --- reference ---------------------------------------------------------------------------------
@@ -328,9 +354,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--psi-warning", type=float, default=Thresholds.psi_warning)
     parser.add_argument("--psi-retrain", type=float, default=Thresholds.psi_retrain)
     parser.add_argument("--min-tickets", type=int, default=Thresholds.min_tickets)
+    parser.add_argument("--min-tickets-psi", type=int, default=Thresholds.min_tickets_psi,
+                        help="smallest batch on which PSI counts (default 200)")
     args = parser.parse_args(argv)
-    t = Thresholds(min_tickets=args.min_tickets, psi_warning=args.psi_warning,
-                   psi_retrain=args.psi_retrain)
+    t = Thresholds(min_tickets=args.min_tickets, min_tickets_psi=args.min_tickets_psi,
+                   psi_warning=args.psi_warning, psi_retrain=args.psi_retrain)
     s = get_settings()
     warehouse.run_etl(s.database_url, warehouse.intent_roles(s))
     results = run(s, t, args.all)

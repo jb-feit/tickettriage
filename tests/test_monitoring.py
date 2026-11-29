@@ -32,16 +32,33 @@ def test_confidence_shares_sum_to_one_and_include_exact_one():
 def test_decide_statuses():
     t = Thresholds()
     assert decide(10, 0.9, 0.95, 0.0, 0.0, t)[0] == "insufficient_data"
-    assert decide(100, 0.9, 0.95, None, None, t)[0] == "no_reference"
-    assert decide(100, 0.94, 0.95, 0.02, 0.03, t)[0] == "ok"
-    status, reasons = decide(100, 0.94, 0.95, 0.15, 0.03, t)
+    assert decide(300, 0.9, 0.95, None, None, t)[0] == "no_reference"
+    assert decide(300, 0.94, 0.95, 0.02, 0.03, t)[0] == "ok"
+    status, reasons = decide(300, 0.94, 0.95, 0.15, 0.03, t)
     assert status == "warning" and "confidence PSI" in reasons[0]
-    status, reasons = decide(100, 0.80, 0.95, 0.05, 0.03, t)  # 15 pp drop
+    status, reasons = decide(300, 0.80, 0.95, 0.05, 0.03, t)  # 15 pp drop: business feels it
     assert status == "retrain" and "auto-route" in reasons[0]
 
 
+def test_confidence_psi_alone_only_warns():
+    # A: PSI far above 0.2, but the model still auto-routes as usual -> just a warning
+    status, reasons = decide(300, 0.95, 0.96, 0.9, 0.03, Thresholds())
+    assert status == "warning" and "auto-routing still normal" in reasons[0]
+    # same PSI with auto-routing already 7 pp down -> retrain
+    status, reasons = decide(300, 0.89, 0.96, 0.9, 0.03, Thresholds())
+    assert status == "retrain" and any("auto-routing falling" in r for r in reasons)
+
+
+def test_psi_is_ignored_on_small_batches():
+    # B: 75 tickets, PSI 0.37 (noise-sized batch), auto-routing normal -> ok, PSI noted only
+    status, reasons = decide(75, 0.97, 0.99, 0.37, 0.43, Thresholds())
+    assert status == "ok" and "PSI not judged" in reasons[-1]
+    # a big auto-route drop still counts on a small batch
+    assert decide(75, 0.69, 0.99, 2.0, 2.3, Thresholds())[0] == "retrain"
+
+
 def test_intent_mix_alone_never_triggers_retraining():
-    status, reasons = decide(100, 0.95, 0.95, 0.02, 2.5, Thresholds())  # huge mix shift only
+    status, reasons = decide(300, 0.95, 0.95, 0.02, 2.5, Thresholds())  # huge mix shift only
     assert status == "warning" and "composition only" in reasons[0]
 
 
