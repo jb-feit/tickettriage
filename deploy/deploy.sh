@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs ON the EC2 instance. CI starts it through AWS Systems Manager (no SSH needed):
-#   AWS_REGION=... BUCKET=... IMAGE=<ecr-uri>:<tag> [EMBEDDING_BACKEND=local] bash deploy.sh
+#   AWS_REGION=... BUCKET=... IMAGE=<ecr-uri>:<tag> bash deploy.sh
 # Re-running it with an older IMAGE tag is the rollback.
 set -euo pipefail
 export HOME="${HOME:-/root}"
@@ -8,7 +8,6 @@ export HOME="${HOME:-/root}"
 : "${AWS_REGION:?AWS_REGION is required}"
 : "${BUCKET:?BUCKET is required}"
 : "${IMAGE:?IMAGE is required}"
-EMBEDDING_BACKEND="${EMBEDDING_BACKEND:-local}"
 
 APP_DIR=/opt/tickettriage
 mkdir -p "$APP_DIR"
@@ -32,7 +31,7 @@ POSTGRES_USER=tickettriage
 POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
 POSTGRES_DB=tickettriage
 POSTGRES_HOST=db
-EMBEDDING_BACKEND=${EMBEDDING_BACKEND}
+EMBEDDING_BACKEND=local
 AWS_REGION=${AWS_REGION}
 MODEL_SOURCE=s3
 S3_BUCKET=${BUCKET}

@@ -1,0 +1,184 @@
+# The self-maintaining loop as CronJobs: no process has to stay alive between runs.
+#   drift-check  every 10 min: ETL + drift check (PSI + trigger) for batches with new traffic
+#   retrain      every 30 min: does nothing unless the guards say go (newest batch says
+#                retrain, served by the current model, outside the cooldown, within today's
+#                label budget); then select -> label -> train -> gate -> promote -> reload api
+# Templates (suspended, started on demand):
+#   kubectl -n tickettriage create job --from=cronjob/load-vectors load-vectors-1
+#   kubectl -n tickettriage create job --from=cronjob/replay replay-1
+# All use the api image (same code, different command) and the same hardened pod settings.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: drift-check
+  namespace: tickettriage
+spec:
+  schedule: "*/10 * * * *"
+  concurrencyPolicy: Forbid           # never two checks at once
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels: {app: jobs, db-access: "true", job: drift-check}
+        spec:
+          restartPolicy: Never
+          serviceAccountName: jobs
+          automountServiceAccountToken: false
+          securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001,
+                            seccompProfile: {type: RuntimeDefault}}
+          containers:
+            - name: drift-check
+              image: tickettriage-api:local
+              imagePullPolicy: IfNotPresent
+              command: ["python", "-m", "tickettriage.monitoring"]
+              envFrom:
+                - configMapRef: {name: tickettriage-config}
+                - secretRef: {name: tickettriage-secrets}
+              securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true,
+                                capabilities: {drop: ["ALL"]}}
+              resources:
+                requests: {cpu: 100m, memory: 512Mi}
+                limits: {memory: 1Gi}
+              volumeMounts:
+                - {name: data, mountPath: /mnt/tickettriage/data, readOnly: true}
+                - {name: artifacts, mountPath: /mnt/tickettriage/artifacts, readOnly: true}
+                - {name: tmp, mountPath: /tmp}
+          volumes:
+            - {name: data, hostPath: {path: /mnt/tickettriage/data, type: Directory}}
+            - {name: artifacts, hostPath: {path: /mnt/tickettriage/artifacts, type: Directory}}
+            - {name: tmp, emptyDir: {}}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: retrain
+  namespace: tickettriage
+spec:
+  schedule: "*/30 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0                 # a failed round is logged, not retried blindly
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels: {app: jobs, db-access: "true", api-access: "true", job: retrain}
+        spec:
+          restartPolicy: Never
+          serviceAccountName: jobs
+          automountServiceAccountToken: false
+          securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001,
+                            seccompProfile: {type: RuntimeDefault}}
+          containers:
+            - name: retrain
+              image: tickettriage-api:local
+              imagePullPolicy: IfNotPresent
+              command: ["python", "-m", "tickettriage.retrain", "--only-if-triggered",
+                        "--api-url", "http://api:8000"]
+              envFrom:
+                - configMapRef: {name: tickettriage-config}
+                - secretRef: {name: tickettriage-secrets}
+              securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true,
+                                capabilities: {drop: ["ALL"]}}
+              resources:
+                requests: {cpu: 250m, memory: 1Gi}
+                limits: {memory: 2Gi}
+              volumeMounts:
+                - {name: data, mountPath: /mnt/tickettriage/data, readOnly: true}
+                - {name: artifacts, mountPath: /mnt/tickettriage/artifacts}   # writes the registry
+                - {name: tmp, mountPath: /tmp}
+          volumes:
+            - {name: data, hostPath: {path: /mnt/tickettriage/data, type: Directory}}
+            - {name: artifacts, hostPath: {path: /mnt/tickettriage/artifacts, type: Directory}}
+            - {name: tmp, emptyDir: {}}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: load-vectors
+  namespace: tickettriage
+spec:
+  suspend: true                       # template only: start with kubectl create job --from=...
+  schedule: "0 0 1 1 *"
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels: {app: jobs, db-access: "true", job: load-vectors}
+        spec:
+          restartPolicy: Never
+          serviceAccountName: jobs
+          automountServiceAccountToken: false
+          securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001,
+                            seccompProfile: {type: RuntimeDefault}}
+          containers:
+            - name: load-vectors
+              image: tickettriage-api:local
+              imagePullPolicy: IfNotPresent
+              command: ["python", "-m", "tickettriage.load_vectors"]
+              envFrom:
+                - configMapRef: {name: tickettriage-config}
+                - secretRef: {name: tickettriage-secrets}
+              securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true,
+                                capabilities: {drop: ["ALL"]}}
+              resources:
+                requests: {cpu: 250m, memory: 1Gi}
+                limits: {memory: 2Gi}
+              volumeMounts:
+                - {name: data, mountPath: /mnt/tickettriage/data, readOnly: true}
+                - {name: tmp, mountPath: /tmp}
+          volumes:
+            - {name: data, hostPath: {path: /mnt/tickettriage/data, type: Directory}}
+            - {name: tmp, emptyDir: {}}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: replay
+  namespace: tickettriage
+spec:
+  suspend: true                       # template only: simulated traffic is started by hand
+  schedule: "0 0 1 1 *"
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels: {app: jobs, db-access: "true", api-access: "true", job: replay}
+        spec:
+          restartPolicy: Never
+          serviceAccountName: jobs
+          automountServiceAccountToken: false
+          securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001,
+                            seccompProfile: {type: RuntimeDefault}}
+          containers:
+            - name: replay
+              image: tickettriage-api:local
+              imagePullPolicy: IfNotPresent
+              command: ["python", "-m", "tickettriage.replay", "--api-url", "http://api:8000",
+                        "--batch-size", "150"]
+              envFrom:
+                - configMapRef: {name: tickettriage-config}
+                - secretRef: {name: tickettriage-secrets}
+              securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true,
+                                capabilities: {drop: ["ALL"]}}
+              resources:
+                requests: {cpu: 100m, memory: 512Mi}
+                limits: {memory: 1Gi}
+              volumeMounts:
+                - {name: data, mountPath: /mnt/tickettriage/data, readOnly: true}
+                - {name: artifacts, mountPath: /mnt/tickettriage/artifacts, readOnly: true}
+                - {name: tmp, mountPath: /tmp}
+          volumes:
+            - {name: data, hostPath: {path: /mnt/tickettriage/data, type: Directory}}
+            - {name: artifacts, hostPath: {path: /mnt/tickettriage/artifacts, type: Directory}}
+            - {name: tmp, emptyDir: {}}

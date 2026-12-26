@@ -1,5 +1,7 @@
 # Extra packages for the prediction service (installed on top of requirements.txt).
 fastapi>=0.110
 uvicorn[standard]>=0.29
-psycopg[binary,pool]>=3.1
+# Pinned: Windows Smart App Control blocks the OpenSSL DLL bundled with psycopg-binary 3.3.9 and
+# 3.3.11; the 3.3.10 build is allowed. Linux (Docker, CI) works with any version.
+psycopg[binary,pool]==3.3.10
 pgvector>=0.3

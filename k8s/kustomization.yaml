@@ -1,0 +1,11 @@
+# kubectl apply -k k8s/     (the Secret is applied separately: python k8s/make_secret.py)
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - rbac.yaml
+  - config.yaml
+  - networkpolicy.yaml
+  - postgres.yaml
+  - api.yaml
+  - jobs.yaml

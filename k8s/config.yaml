@@ -1,0 +1,37 @@
+# Non-secret settings, shared by the api and the jobs (read as environment variables, exactly
+# like .env locally). Secrets (database password, API key) are in the Secret
+# `tickettriage-secrets`, created from .env by k8s/make_secret.py and never committed.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tickettriage-config
+  namespace: tickettriage
+data:
+  POSTGRES_HOST: postgres            # the Service name of the database
+  POSTGRES_PORT: "5432"
+  POSTGRES_USER: tickettriage
+  POSTGRES_DB: tickettriage
+  EMBEDDING_BACKEND: local
+  LOCAL_EMBED_MODEL: sentence-transformers/all-MiniLM-L6-v2
+  HF_HUB_OFFLINE: "1"                # the embedding model is baked into the image: no downloads
+  MODEL_SOURCE: local                # registry on the mounted artifacts folder (S3 on AWS later)
+  DATA_DIR: /mnt/tickettriage/data
+  ARTIFACTS_DIR: /mnt/tickettriage/artifacts
+  AUTO_ROUTE_THRESHOLD: "0.7"
+  SEED: "42"
+  LABELER: simulated
+  LABEL_ERROR_RATE: "0.1"
+  RETRAIN_COOLDOWN_MINUTES: "60"
+  LABEL_BUDGET_PER_DAY: "1000"
+---
+# Runs once, when the database volume is first created (same file as db/init.sql).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init
+  namespace: tickettriage
+data:
+  init.sql: |
+    CREATE EXTENSION IF NOT EXISTS vector;
+    CREATE SCHEMA IF NOT EXISTS ops;
+    CREATE SCHEMA IF NOT EXISTS dw;

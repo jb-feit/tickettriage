@@ -7,7 +7,7 @@ import psycopg
 import pytest
 from conftest import FakeEmbedder
 
-from tickettriage import db, load_vectors, model_store, replay, retrain
+from tickettriage import db, load_vectors, model_store, monitoring, replay, retrain, warehouse
 from tickettriage.data import make_splits, save_splits, split_intents
 from tickettriage.embeddings import embed_all
 from tickettriage.train import train_baseline
@@ -98,3 +98,18 @@ def test_round_learns_unseen_intents_and_promotes(settings, synthetic_df, monkey
         assert conn.execute("SELECT count(DISTINCT prediction_id) FROM ops.labels"
                             ).fetchone()[0] == 160
     assert np.isfinite(again["candidate_metrics"]["test"]["macro_f1"])
+
+    # guards for unattended runs (scheduler / CronJob)
+    warehouse.run_etl(URL, warehouse.intent_roles(s))
+    monitoring.build_reference(URL, baseline.version, clf)
+    checks = {c["batch_id"]: c for c in monitoring.check_batches(URL)}
+    assert checks["r1-b01"]["status"] == "retrain"        # baseline did badly on unseen intents
+
+    go, reason, _ = retrain.should_retrain(s, "r1", 300, retrain.LoopGuard(cooldown_minutes=60))
+    assert not go and "cooldown" in reason                 # a round just ran
+    go, reason, _ = retrain.should_retrain(
+        s, "r1", 300, retrain.LoopGuard(cooldown_minutes=0, labels_per_day=100))
+    assert not go and "budget" in reason                   # 160 labels bought today
+    go, reason, _ = retrain.should_retrain(
+        s, "r1", 300, retrain.LoopGuard(cooldown_minutes=0, labels_per_day=10_000))
+    assert not go and "waiting for fresh traffic" in reason  # r1 was served by the old model

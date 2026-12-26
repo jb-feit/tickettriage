@@ -1,0 +1,7 @@
+# Everything of TicketTriage lives in one namespace: one place for RBAC and NetworkPolicies.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tickettriage
+  labels:
+    app.kubernetes.io/part-of: tickettriage

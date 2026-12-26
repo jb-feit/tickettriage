@@ -5,7 +5,6 @@ transformation often. Everything is driven by the random generator passed in, so
 always produces the same drifted text (reproducible experiments).
 
 This is SIMULATED drift. It changes the wording, not the meaning; the true intent stays the same.
-Later an LLM paraphraser can replace or complement it (same interface).
 """
 
 from __future__ import annotations

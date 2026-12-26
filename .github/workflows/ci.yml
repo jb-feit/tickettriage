@@ -59,8 +59,6 @@ jobs:
       BUCKET: ${{ vars.S3_BUCKET }}
       INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
       ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY || 'tickettriage' }}
-      EMBEDDING_BACKEND: ${{ vars.EMBEDDING_BACKEND || 'local' }}
-      WITH_LOCAL_EMBEDDINGS: ${{ vars.WITH_LOCAL_EMBEDDINGS || '1' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -77,8 +75,7 @@ jobs:
           REGISTRY: ${{ steps.ecr.outputs.registry }}
         run: |
           IMAGE="${REGISTRY}/${ECR_REPOSITORY}:api-${GITHUB_SHA}"
-          docker build -f docker/Dockerfile.api \
-            --build-arg WITH_LOCAL_EMBEDDINGS="${WITH_LOCAL_EMBEDDINGS}" -t "$IMAGE" .
+          docker build -f docker/Dockerfile.api -t "$IMAGE" .
           docker push "$IMAGE"
           echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
 
@@ -91,7 +88,7 @@ jobs:
         run: |
           CMD="aws s3 cp s3://${BUCKET}/deploy/deploy.sh /tmp/deploy.sh --region ${AWS_REGION}"
           CMD="${CMD} && AWS_REGION=${AWS_REGION} BUCKET=${BUCKET} IMAGE=${IMAGE}"
-          CMD="${CMD} EMBEDDING_BACKEND=${EMBEDDING_BACKEND} bash /tmp/deploy.sh"
+          CMD="${CMD} bash /tmp/deploy.sh"
           jq -n --arg cmd "$CMD" '{commands: [$cmd]}' > ssm-params.json
 
           CMD_ID=$(aws ssm send-command --instance-ids "$INSTANCE_ID" \

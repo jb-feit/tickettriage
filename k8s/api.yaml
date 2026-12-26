@@ -1,0 +1,78 @@
+# The prediction API. One replica: /admin/reload switches the model in the pod it reaches, so
+# with several replicas every pod would have to be told (or poll the registry); see the paper.
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: tickettriage
+  labels: {app: api}
+spec:
+  type: NodePort            # local cluster: reachable from Windows (k3d maps 8001 -> 30080)
+  selector: {app: api}
+  ports:
+    - port: 8000
+      targetPort: 8000
+      nodePort: 30080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: tickettriage
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: api}
+  strategy:
+    type: RollingUpdate     # new pod must be ready before the old one stops: no downtime
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  template:
+    metadata:
+      labels:
+        app: api
+        db-access: "true"   # NetworkPolicy: may talk to postgres
+    spec:
+      serviceAccountName: api
+      automountServiceAccountToken: false     # the api never talks to the Kubernetes API
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001                      # the "app" user from Dockerfile.api
+        runAsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: api
+          image: tickettriage-api:local
+          imagePullPolicy: IfNotPresent       # imported into the cluster by `k3d image import`
+          ports:
+            - containerPort: 8000
+          envFrom:
+            - configMapRef: {name: tickettriage-config}
+            - secretRef: {name: tickettriage-secrets}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true      # nothing in the image can be changed at runtime
+            capabilities: {drop: ["ALL"]}
+          startupProbe:                       # loading the embedding model takes a while
+            httpGet: {path: /health, port: 8000}
+            periodSeconds: 5
+            failureThreshold: 36              # up to 3 minutes
+          readinessProbe:                     # traffic only when model + database are ready
+            httpGet: {path: /ready, port: 8000}
+            periodSeconds: 10
+          livenessProbe:                      # restart the pod if the process hangs
+            httpGet: {path: /health, port: 8000}
+            periodSeconds: 20
+          resources:
+            requests: {cpu: 250m, memory: 1Gi}
+            limits: {memory: 2Gi}
+          volumeMounts:
+            - name: artifacts
+              mountPath: /mnt/tickettriage/artifacts
+              readOnly: true                  # the api only reads the registry
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: artifacts
+          hostPath: {path: /mnt/tickettriage/artifacts, type: Directory}
+        - name: tmp
+          emptyDir: {}

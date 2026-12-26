@@ -6,7 +6,7 @@
 
 1. SELECT   `budget` unlabeled tickets with a strategy (selection.py, pgvector).
 2. LABEL    with the configured labeler (labeling.py). Labels are WEAK: the simulated labeler
-            is wrong `LABEL_ERROR_RATE` of the time, an LLM will be wrong sometimes too.
+            is wrong `LABEL_ERROR_RATE` of the time, as a human annotator sometimes is.
 3. TRAIN    a candidate on ops.samples: the original training split + every labeled ticket so
             far (split='labeled'). Read from Postgres: the database is the training-data store.
 4. GATE     candidate vs. the serving model, on data no labeler ever touched:
@@ -318,19 +318,87 @@ def run_round(
             "candidate_metrics": cand_m, "current_metrics": cur_m, **detail}
 
 
-def latest_status(url: str, run: str | None) -> str | None:
+def latest_check(url: str, run: str | None) -> dict | None:
+    """Drift check of the NEWEST batch (by its traffic), optionally within one run.
+
+    Not "the newest check row": one drift-check run checks many batches at the same moment.
+    """
     with psycopg.connect(url, connect_timeout=5) as conn:
         if conn.execute("SELECT to_regclass('dw.v_latest_drift_check')").fetchone()[0] is None:
             return None
-        # the status of the NEWEST batch (by its traffic), not of the newest check row:
-        # one drift-check run checks many batches at the same moment
         row = conn.execute(
-            "SELECT c.status FROM dw.v_latest_drift_check c "
+            "SELECT c.status, c.model_version, c.batch_id FROM dw.v_latest_drift_check c "
             "JOIN dw.dim_batch b USING (batch_id) "
             "WHERE %s::text IS NULL OR c.batch_id LIKE %s::text || '%%' "
             "ORDER BY b.last_seen DESC, c.batch_id DESC LIMIT 1", (run, run),
         ).fetchone()
-    return row[0] if row else None
+    return None if row is None else {"status": row[0], "model_version": row[1],
+                                     "batch_id": row[2]}
+
+
+def latest_status(url: str, run: str | None) -> str | None:
+    check = latest_check(url, run)
+    return None if check is None else check["status"]
+
+
+# --- guards for running unattended (scheduler / Kubernetes CronJob) ----------------------------
+@dataclass(frozen=True)
+class LoopGuard:
+    cooldown_minutes: float = 60     # at most one round per cooldown
+    labels_per_day: int = 1000       # label budget per UTC day (annotator capacity)
+    min_round: int = 50              # a round smaller than this is not worth training
+
+    @classmethod
+    def from_env(cls) -> LoopGuard:
+        import os
+
+        return cls(float(os.getenv("RETRAIN_COOLDOWN_MINUTES", cls.cooldown_minutes)),
+                   int(os.getenv("LABEL_BUDGET_PER_DAY", cls.labels_per_day)))
+
+
+DEFAULT_GUARD = LoopGuard()
+
+
+def should_retrain(
+    s: Settings, run: str | None, budget: int, guard: LoopGuard = DEFAULT_GUARD
+) -> tuple[bool, str, int]:
+    """Decide whether an unattended round may start. Returns (go, reason, labels allowed)."""
+    url = s.database_url
+    with psycopg.connect(url, connect_timeout=5) as conn:
+        has_evals = conn.execute("SELECT to_regclass('dw.fact_model_eval')").fetchone()[0]
+        minutes_since = None
+        if has_evals:
+            minutes_since = conn.execute(
+                "SELECT extract(epoch FROM now() - max(evaluated_at)) / 60 "
+                "FROM dw.fact_model_eval").fetchone()[0]
+        labels_today = conn.execute(
+            "SELECT count(*) FROM ops.labels "
+            "WHERE created_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'"
+        ).fetchone()[0]
+
+    # 1. cooldown: give the last round's model time to see traffic
+    if minutes_since is not None and float(minutes_since) < guard.cooldown_minutes:
+        return False, (f"cooldown: last round {float(minutes_since):.0f} min ago "
+                       f"(< {guard.cooldown_minutes:.0f})"), 0
+    # 2. label budget for today
+    allowed = min(budget, guard.labels_per_day - labels_today)
+    if allowed < guard.min_round:
+        return False, (f"daily label budget used: {labels_today} of {guard.labels_per_day} "
+                       "labels today"), 0
+    # 3. the drift check must say retrain ...
+    check = latest_check(url, run)
+    if check is None:
+        return False, "no drift check yet", 0
+    if check["status"] != "retrain":
+        return False, f"newest batch {check['batch_id']} is {check['status']!r}", 0
+    # 4. ... about the model that is serving NOW. Right after a promotion the newest batch
+    #    was still served by the old model: wait for fresh traffic and a fresh check.
+    serving = model_store.resolve(s).version
+    if check["model_version"] != serving:
+        return False, (f"newest batch {check['batch_id']} was served by "
+                       f"{check['model_version']}, now serving {serving}: waiting for fresh "
+                       "traffic"), 0
+    return True, f"newest batch {check['batch_id']} says retrain", allowed
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -341,18 +409,24 @@ def main(argv: list[str] | None = None) -> None:
                         help="select from this replay run (default: the newest); 'all' = any")
     parser.add_argument("--api-url", default="http://127.0.0.1:8000")
     parser.add_argument("--only-if-triggered", action="store_true",
-                        help="do nothing unless the latest drift check says 'retrain'")
+                        help="unattended mode: run only if the newest batch (served by the "
+                             "current model) says 'retrain', outside the cooldown and within "
+                             "today's label budget")
     parser.add_argument("--dry-run", action="store_true", help="evaluate but never promote")
     args = parser.parse_args(argv)
 
     s = get_settings()
+    # wait for the database first: in Kubernetes a new pod may be refused for a few
+    # seconds (dependencies start in any order; the network policy lands just after start)
+    db.wait_for_db(s.database_url)
     run = None if args.run == "all" else (args.run or newest_replay_run(s.database_url))
+    budget = args.budget
     if args.only_if_triggered:
-        status = latest_status(s.database_url, run)
-        if status != "retrain":
-            print(f"latest drift status is {status!r}: no retraining needed")
+        go, reason, budget = should_retrain(s, run, args.budget, LoopGuard.from_env())
+        print(f"{'retraining' if go else 'no retraining'}: {reason}")
+        if not go:
             return
-    run_round(s, args.strategy, args.budget, run, args.api_url, promote=not args.dry_run)
+    run_round(s, args.strategy, budget, run, args.api_url, promote=not args.dry_run)
 
 
 if __name__ == "__main__":

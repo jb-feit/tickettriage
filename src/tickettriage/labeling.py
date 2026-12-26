@@ -5,16 +5,16 @@ All labelers share one interface, so the retraining job does not care where labe
     labeler.name                       e.g. "simulated(error=0.10)"
     labeler.label(tickets) -> [intent or None]   tickets: list of dicts with prediction_id, text
 
-  simulated  stands in for an LLM until Bedrock is set up. It looks up the TRUE intent of a
-             replayed ticket (ops.replay_truth) and, with probability `error_rate`, returns a
-             wrong intent instead, imitating an imperfect labeler. Can only label replayed
-             tickets (live ones have no truth) -> returns None for those.
-  bedrock    the real LLM labeler (week 4, once Bedrock access works).
+  simulated  a simulated human annotator (the labeling queue a support team would work
+             through). It looks up the TRUE intent of a replayed ticket (ops.replay_truth)
+             and, with probability `error_rate`, returns a wrong intent instead, imitating an
+             annotator who makes mistakes. Can only label replayed tickets (live ones have no
+             truth) -> returns None for those.
 
 Labels from any labeler are WEAK labels: they are used for training, never for evaluation.
 Evaluation always uses the dataset's ground truth (frozen test set, future holdout).
 
-Select with LABELER=simulated|bedrock and LABEL_ERROR_RATE=0.1 in .env.
+Configure with LABELER=simulated and LABEL_ERROR_RATE=0.1 in .env.
 """
 
 from __future__ import annotations
@@ -59,9 +59,4 @@ def get_labeler(url: str, intents: Sequence[str], seed: int = 0):
     kind = os.getenv("LABELER", "simulated").lower()
     if kind == "simulated":
         return SimulatedLabeler(url, intents, float(os.getenv("LABEL_ERROR_RATE", "0.1")), seed)
-    if kind == "bedrock":
-        raise NotImplementedError(
-            "The Bedrock labeler is added once Bedrock access works "
-            "(python -m tickettriage.check_bedrock --judge). Use LABELER=simulated for now."
-        )
-    raise ValueError(f"LABELER must be 'simulated' or 'bedrock', got {kind!r}")
+    raise ValueError(f"LABELER must be 'simulated', got {kind!r}")

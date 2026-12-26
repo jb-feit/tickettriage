@@ -19,8 +19,6 @@ def settings(tmp_path) -> Settings:
         launch_fraction=0.75,
         embedding_backend="local",
         local_embed_model="fake/test-model",
-        bedrock_embed_model_id="amazon.titan-embed-text-v2:0",
-        bedrock_embed_dims=512,
         aws_region="eu-central-1",
     )
 

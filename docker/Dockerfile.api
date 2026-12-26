@@ -1,7 +1,7 @@
 FROM python:3.11-slim
 
-# 1 = bake CPU PyTorch and the local embedding model into the image (EMBEDDING_BACKEND=local)
-# 0 = lean image for EMBEDDING_BACKEND=bedrock
+# 1 = bake CPU PyTorch and the local embedding model into the image (the real image)
+# 0 = no embedding model: only for CI's quick build check, this image cannot predict
 ARG WITH_LOCAL_EMBEDDINGS=1
 ARG LOCAL_EMBED_MODEL=sentence-transformers/all-MiniLM-L6-v2
 

@@ -172,7 +172,12 @@ GROUP BY d.full_date, i.intent_name, i.intent_role;
 _NEW_PREDS = """
 CREATE TEMP TABLE new_preds ON COMMIT DROP AS
 SELECT p.id, p.created_at, p.text, p.predicted_intent, p.confidence, p.auto_routed,
-       p.model_version, p.latency_ms, coalesce(p.batch_id, 'live') AS batch_id,
+       p.model_version, p.latency_ms,
+       -- live traffic is cut into one batch per UTC day, so a drift check looks at recent
+       -- traffic instead of everything since day one
+       coalesce(p.batch_id, 'live-' || to_char(p.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD'))
+           AS batch_id,
+       CASE WHEN p.batch_id IS NULL THEN 'live' ELSE 'replay' END AS source,
        (p.created_at AT TIME ZONE 'UTC')::date AS day
 FROM ops.predictions p
 WHERE NOT EXISTS (SELECT 1 FROM dw.fact_prediction f WHERE f.prediction_id = p.id)
@@ -227,8 +232,7 @@ ON CONFLICT (date_key) DO NOTHING
 
 _LOAD_BATCHES = """
 INSERT INTO dw.dim_batch (batch_id, source, first_seen, last_seen)
-SELECT batch_id, CASE WHEN batch_id = 'live' THEN 'live' ELSE 'replay' END,
-       min(created_at), max(created_at)
+SELECT batch_id, min(source), min(created_at), max(created_at)
 FROM new_preds GROUP BY batch_id
 ON CONFLICT (batch_id) DO UPDATE
    SET first_seen = least(dw.dim_batch.first_seen, EXCLUDED.first_seen),
@@ -321,6 +325,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--rebuild", action="store_true", help="empty dw and reload everything")
     args = parser.parse_args(argv)
     s = get_settings()
+    # wait for the database first: in Kubernetes a new pod may be refused for a few
+    # seconds (dependencies start in any order; the network policy lands just after start)
+    db.wait_for_db(s.database_url)
     loaded = run_etl(s.database_url, intent_roles(s), rebuild=args.rebuild)
     with psycopg.connect(s.database_url, connect_timeout=5) as conn:
         total = conn.execute("SELECT count(*) FROM dw.fact_prediction").fetchone()[0]

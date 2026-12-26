@@ -28,8 +28,6 @@ class Settings:
     launch_fraction: float
     embedding_backend: str
     local_embed_model: str
-    bedrock_embed_model_id: str
-    bedrock_embed_dims: int
     aws_region: str
     database_url: str = "postgresql://tickettriage:change-me-locally@localhost:5432/tickettriage"
     model_source: str = "local"
@@ -63,8 +61,6 @@ def get_settings() -> Settings:
         local_embed_model=os.getenv(
             "LOCAL_EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
         ),
-        bedrock_embed_model_id=os.getenv("BEDROCK_EMBED_MODEL_ID", "amazon.titan-embed-text-v2:0"),
-        bedrock_embed_dims=int(os.getenv("BEDROCK_EMBED_DIMS", "512")),
         aws_region=os.getenv("AWS_REGION", "eu-central-1"),
         database_url=database_url,
         model_source=os.getenv("MODEL_SOURCE", "local").lower(),
@@ -79,10 +75,8 @@ def embedding_tag(s: Settings) -> str:
     """Folder-safe name that identifies the embedding model.
 
     Embeddings from different models live in different folders, so they can never be mixed.
+    The only backend is a local sentence-transformers model (LOCAL_EMBED_MODEL).
     """
-    if s.embedding_backend == "bedrock":
-        model = s.bedrock_embed_model_id.replace(":", "-")
-        return f"bedrock__{model}__{s.bedrock_embed_dims}"
     if s.embedding_backend == "local":
         return "local__" + s.local_embed_model.replace("/", "_")
-    raise ValueError(f"EMBEDDING_BACKEND must be 'local' or 'bedrock', got {s.embedding_backend!r}")
+    raise ValueError(f"EMBEDDING_BACKEND must be 'local', got {s.embedding_backend!r}")

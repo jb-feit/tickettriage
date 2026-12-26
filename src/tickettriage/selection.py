@@ -1,6 +1,6 @@
 """Which tickets are worth labeling? Selection strategies over ops.predictions, using pgvector.
 
-Labels cost money (an LLM call each), so a retraining round buys a fixed BUDGET of labels and
+Labels cost annotator time, so a retraining round buys a fixed BUDGET of labels and
 the strategy decides which tickets get them:
 
   random          baseline: every unlabeled ticket equally likely

@@ -1,8 +1,7 @@
 """Turn ticket text into vectors, with an on-disk cache.
 
-Two interchangeable backends:
-  local   - sentence-transformers on CPU (free; fine for week 1)
-  bedrock - Amazon Titan Text Embeddings V2
+Backend: a local sentence-transformers model on CPU (LOCAL_EMBED_MODEL, default
+all-MiniLM-L6-v2). Free, no cloud calls.
 
 Rule: one embedding model per vector store. Each model writes to its own folder
 (data/embeddings/<tag>/) and every file records the model id, so mixing is detectable.
@@ -14,7 +13,6 @@ import argparse
 import hashlib
 import json
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -43,43 +41,10 @@ class LocalEmbedder:
         return np.asarray(vecs, dtype=np.float32)
 
 
-class BedrockEmbedder:
-    def __init__(self, model_id: str, dims: int, region: str, workers: int = 8) -> None:
-        import boto3
-        from botocore.config import Config
-
-        self._bedrock_model = model_id
-        self.dim = dims
-        self.workers = workers
-        self.model_id = f"bedrock:{model_id}:{dims}"
-        self._client = boto3.client(
-            "bedrock-runtime",
-            region_name=region,
-            config=Config(retries={"max_attempts": 8, "mode": "adaptive"}),
-        )
-
-    def _embed_one(self, text: str) -> list[float]:
-        body = json.dumps({"inputText": text, "dimensions": self.dim, "normalize": True})
-        resp = self._client.invoke_model(
-            modelId=self._bedrock_model,
-            body=body,
-            accept="application/json",
-            contentType="application/json",
-        )
-        return json.loads(resp["body"].read())["embedding"]
-
-    def embed(self, texts: Sequence[str]) -> np.ndarray:
-        with ThreadPoolExecutor(max_workers=self.workers) as pool:
-            vecs = list(pool.map(self._embed_one, texts))
-        return np.asarray(vecs, dtype=np.float32)
-
-
 def get_embedder(s: Settings):
     if s.embedding_backend == "local":
         return LocalEmbedder(s.local_embed_model)
-    if s.embedding_backend == "bedrock":
-        return BedrockEmbedder(s.bedrock_embed_model_id, s.bedrock_embed_dims, s.aws_region)
-    raise ValueError(f"EMBEDDING_BACKEND must be 'local' or 'bedrock', got {s.embedding_backend!r}")
+    raise ValueError(f"EMBEDDING_BACKEND must be 'local', got {s.embedding_backend!r}")
 
 
 def _fingerprint(texts: Sequence[str]) -> str:

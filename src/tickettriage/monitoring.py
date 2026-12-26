@@ -35,7 +35,7 @@ import numpy as np
 import psycopg
 from pgvector.psycopg import register_vector
 
-from tickettriage import model_store, warehouse
+from tickettriage import db, model_store, warehouse
 from tickettriage.config import Settings, get_settings
 
 # Confidence buckets: finer near 1.0, where a healthy model puts most of its predictions.
@@ -360,6 +360,9 @@ def main(argv: list[str] | None = None) -> None:
     t = Thresholds(min_tickets=args.min_tickets, min_tickets_psi=args.min_tickets_psi,
                    psi_warning=args.psi_warning, psi_retrain=args.psi_retrain)
     s = get_settings()
+    # wait for the database first: in Kubernetes a new pod may be refused for a few
+    # seconds (dependencies start in any order; the network policy lands just after start)
+    db.wait_for_db(s.database_url)
     warehouse.run_etl(s.database_url, warehouse.intent_roles(s))
     results = run(s, t, args.all)
     print(HEADER)

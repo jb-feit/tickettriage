@@ -1,0 +1,59 @@
+# RBAC: least privilege.
+# - Each workload runs under its own ServiceAccount, and none of them gets a token mounted
+#   (automountServiceAccountToken: false): the api, the jobs and the database never call the
+#   Kubernetes API, so a compromised pod cannot use the cluster's API either.
+# - One "operator" identity (for a person or, later, CI) may do exactly what operating the
+#   system needs in this namespace: watch pods and logs, start jobs from the CronJob
+#   templates, pause/resume CronJobs, roll the api. It cannot read Secrets, change RBAC, or
+#   touch any other namespace.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: api, namespace: tickettriage}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: jobs, namespace: tickettriage}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: postgres, namespace: tickettriage}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: operator, namespace: tickettriage}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: operator, namespace: tickettriage}
+rules:
+  - apiGroups: [""]
+    resources: [pods, pods/log, services, configmaps, events]
+    verbs: [get, list, watch]
+  - apiGroups: ["batch"]
+    resources: [jobs]
+    verbs: [get, list, watch, create, delete]       # start a replay / load-vectors run
+  - apiGroups: ["batch"]
+    resources: [cronjobs]
+    verbs: [get, list, watch, patch]                # suspend / resume the loop
+  - apiGroups: ["apps"]
+    resources: [deployments, statefulsets]
+    verbs: [get, list, watch]
+  - apiGroups: ["apps"]
+    resources: [deployments]
+    resourceNames: [api]
+    verbs: [patch]                                  # rollout restart of the api only
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: operator, namespace: tickettriage}
+subjects:
+  - kind: ServiceAccount
+    name: operator
+    namespace: tickettriage
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: operator

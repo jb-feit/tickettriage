@@ -19,7 +19,7 @@ def test_embed_split_caches_and_detects_changes(tmp_path):
 
 def test_embed_split_recomputes_when_model_changes(tmp_path):
     a, b = FakeEmbedder(), FakeEmbedder()
-    b.model_id = "bedrock:something-else:512"
+    b.model_id = "local:some-other-model"
     texts = ["intent_1 example a"]
     embed_split("train", texts, a, tmp_path)
     embed_split("train", texts, b, tmp_path)

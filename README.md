@@ -1,7 +1,7 @@
 # TicketTriage
 
 An evaluation-gated MLOps pipeline that classifies support tickets, watches its own
-quality with an LLM judge, and retrains on vector data when quality drops.
+quality with label-free drift signals, and retrains on vector data when quality drops.
 
 Built as a 4-5 week project for two master's courses:
 **virtualization / DevOps / MLOps** and **data warehousing**.
@@ -16,11 +16,12 @@ Built as a 4-5 week project for two master's courses:
 
 A ticket comes in ("my order never arrived"). The API returns an **intent**, a
 **confidence score** and the team to route it to. Every prediction is logged with its
-embedding to Postgres (pgvector) and loaded into a small warehouse. A worker samples
-predictions, asks an LLM (Amazon Bedrock) whether each one is correct, and tracks that
-estimated accuracy over time. When quality drops, tickets that the model is unsure about
-are selected by vector similarity, labeled, and used to retrain. A new model is deployed
-**only if it beats the current one** on a frozen test set (the evaluation gate).
+embedding to Postgres (pgvector) and loaded into a small warehouse. A drift check compares
+each traffic batch with the model's behaviour on a frozen test set (confidence and intent-mix
+PSI, auto-route rate). When it signals a drop, tickets worth labeling are selected (low
+confidence, or far from the training data by vector distance), labeled by a simulated
+annotator, and used to retrain. A new model is deployed **only if it beats the current one**
+on ground-truth data (the evaluation gate).
 
 ## Architecture (target)
 
@@ -31,11 +32,9 @@ flowchart LR
   ci -->|deploy| host
   subgraph host[EC2 instance, Docker Compose]
     api[api] --> db[(Postgres + pgvector + warehouse)]
-    worker[worker: drift, judge, retrain] --> db
+    worker[worker: ETL, drift check, retrain] --> db
     dash[dashboard] --> db
   end
-  api --> bedrock[[Bedrock: embeddings]]
-  worker --> bedrock
   worker --> s3[(S3: model versions)]
   api --> s3
 ```
@@ -47,9 +46,9 @@ flowchart LR
 | Classifier on embeddings, in Docker | Retraining in a Lambda container image |
 | CI/CD with GitHub Actions, images in ECR | Terraform for the AWS resources |
 | Postgres + pgvector, small star schema + ETL | Second drift stage with brand-new intents |
-| Dashboard on the warehouse | LLM zero-shot baseline comparison |
-| LLM judge, validated against ground truth | |
-| Vector-based sample selection, labeling, retraining | |
+| Dashboard on the warehouse | Manual labeling page in Streamlit |
+| Drift detection (PSI, auto-route drop) | |
+| Vector-based sample selection, simulated labeling, retraining | |
 | Evaluation gate, model versions in S3 | |
 
 Deliberately out of scope: Kubernetes, Jenkins, Ansible, MLflow. They are discussed in the
@@ -165,14 +164,8 @@ docker compose exec db psql -U tickettriage -d tickettriage     # then: \dx
 docker compose down
 ```
 
-To reach Bedrock from the container (only with `EMBEDDING_BACKEND=bedrock`), also add
-`-v "$env:USERPROFILE\.aws:/root/.aws:ro"` to the `docker run` command.
-
-### Use Amazon Bedrock embeddings instead
-
-Follow [docs/AWS_SETUP.md](docs/AWS_SETUP.md), set `EMBEDDING_BACKEND=bedrock` in `.env`,
-run `make check-bedrock`, then `make embed`. Vectors from different models are stored in
-separate folders and must never be mixed, so pick one model for the whole project.
+Embeddings always come from the local model in `LOCAL_EMBED_MODEL` (MiniLM by default).
+Vectors from different models are stored in separate folders and must never be mixed.
 
 ## Data
 
@@ -188,9 +181,10 @@ the evaluation gate, and `stream` is replayed as simulated production traffic.
 
 - The dataset is template-generated, so baseline accuracy will be very high. The interesting
   results come after the simulated drift, not from the baseline number.
-- Drift is **simulated** (LLM-paraphrased tickets in a different style), not observed.
-- The judge is validated against the dataset's ground-truth labels, which the live system
-  never sees.
+- Drift is **simulated** (unseen intents mixed in, plus rule-based style changes such as
+  typos and abbreviations), not observed.
+- Labels come from a **simulated annotator** (the true intent, wrong 10% of the time), standing
+  in for a human labeling queue. Evaluation always uses the dataset's ground truth.
 
 ## Roadmap
 
@@ -198,6 +192,6 @@ the evaluation gate, and `stream` is replayed as simulated production traffic.
 |---|---|
 | 1 | AWS basics, dataset split, baseline in Docker, repo + CI skeleton |
 | 2 | FastAPI service, prediction logging to pgvector, vectors in Postgres, deploy to EC2 from CI (done in [docs/WEEK2.md](docs/WEEK2.md)) |
-| 3 | Warehouse schema + ETL, traffic replay, LLM judge, dashboard |
+| 3 | Warehouse schema + ETL, traffic replay, drift detection, dashboard |
 | 4 | Sample selection, labeling, retraining job, evaluation gate, model versions |
 | 5 | Experiments, report, demo, tear down AWS resources |

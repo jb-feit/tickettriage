@@ -78,7 +78,7 @@ CREATE TABLE IF NOT EXISTS ops.replay_batches (
 CREATE TABLE IF NOT EXISTS ops.labels (
     prediction_id bigint PRIMARY KEY,
     intent        text NOT NULL,      -- the label (may be wrong: weak label)
-    labeler       text NOT NULL,      -- e.g. simulated(error=0.10) or bedrock:<model id>
+    labeler       text NOT NULL,      -- e.g. simulated(error=0.10)
     strategy      text NOT NULL,      -- how the ticket was selected
     round_id      text NOT NULL,      -- which retraining round bought it
     created_at    timestamptz NOT NULL DEFAULT now()

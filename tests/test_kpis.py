@@ -54,13 +54,14 @@ def loaded():
 def test_batch_kpis_split_run_and_batch_number(loaded):
     df = kpis.batch_kpis(loaded).set_index("batch_id")
     assert df.loc["run1-b02", "run"] == "run1" and df.loc["run1-b02", "batch_no"] == 2
-    assert df.loc["live", "run"] == "live" and df.loc["live", "source"] == "live"
+    live = df[df["source"] == "live"].index[0]      # one batch per UTC day: live-YYYY-MM-DD
+    assert live.startswith("live-") and df.loc[live, "run"] == live
     assert df.loc["run1-b01", "accuracy"] == pytest.approx(1.0)
     assert df.loc["run1-b02", "accuracy"] == pytest.approx(0.5)
     assert df.loc["run1-b02", "accuracy_known_intents"] == pytest.approx(1.0)
     assert df.loc["run1-b02", "future_share"] == pytest.approx(0.5)
     assert df.loc["run1-b02", "reference_auto_route_rate"] == pytest.approx(0.95)
-    assert df.loc["live", "accuracy"] is None or np.isnan(df.loc["live", "accuracy"])
+    assert df.loc[live, "accuracy"] is None or np.isnan(df.loc[live, "accuracy"])
 
 
 def test_unseen_routing_filters_by_run(loaded):
