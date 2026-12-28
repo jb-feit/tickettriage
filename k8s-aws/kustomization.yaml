@@ -1,0 +1,14 @@
+# AWS overlay (a sibling of k8s/, since kustomize forbids an overlay inside its base):
+# the base manifests (k8s/) unchanged, only the image comes from ECR.
+#   k3s kubectl apply -k k8s-aws
+# deploy/deploy.sh replaces the two placeholders with the image CI pushed (<ecr-uri>:api-<sha>).
+# The host paths (/mnt/tickettriage/data, /mnt/tickettriage/artifacts) are the same as in the
+# local k3d cluster; on EC2 they are folders on the instance's disk, synced with S3.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../k8s
+images:
+  - name: tickettriage-api
+    newName: IMAGE_NAME_PLACEHOLDER
+    newTag: IMAGE_TAG_PLACEHOLDER

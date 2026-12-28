@@ -1,0 +1,2 @@
+# shell scripts run on Linux (EC2, containers): always LF
+*.sh text eol=lf

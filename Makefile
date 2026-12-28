@@ -11,12 +11,12 @@ export PYTHONPATH := $(CURDIR)/src
 
 # Extra arguments for any pipeline job: make retrain ARGS="--strategy novelty --budget 200"
 
-.PHONY: data embed train all test lint notebook dashboard api load-vectors etl replay drift-check retrain loop k8s-up k8s-cluster k8s-image k8s-deploy k8s-load-vectors k8s-replay k8s-drift-check k8s-retrain k8s-status k8s-logs k8s-down publish-model up down docker-build docker-train db-up db-down db-psql
+.PHONY: data embed train all test lint notebook dashboard api load-vectors etl replay drift-check retrain loop k8s-up k8s-cluster k8s-image k8s-deploy k8s-load-vectors k8s-replay k8s-drift-check k8s-retrain k8s-status k8s-logs k8s-down aws-plan aws-setup aws-upload aws-status aws-start aws-stop aws-shell aws-api aws-teardown publish-model up down docker-build docker-train db-up db-down db-psql
 
 data:            ## download + clean + split the dataset
 	$(PY) -m tickettriage.data
 
-embed:           ## embed every split with the backend chosen in .env
+embed:           ## embed every split with the local model (LOCAL_EMBED_MODEL)
 	$(PY) -m tickettriage.embeddings
 
 train:           ## train and evaluate the baseline classifier
@@ -129,3 +129,36 @@ k8s-logs:        ## logs of the newest job of one kind: make k8s-logs JOB=retrai
 
 k8s-down:        ## delete the cluster (and its database)
 	$(K3D) cluster delete tickettriage
+
+# --- AWS (k3s on one EC2 instance; resources created by deploy/aws_setup.py) ----------------
+# First time:  make aws-plan, make aws-setup, make aws-upload, then set the GitHub variables it
+# prints and push to main (CI builds the image and deploys). Access only through SSM.
+AWS_SETUP := $(PY) deploy/aws_setup.py
+
+aws-plan:        ## show which AWS resources exist / would be created (changes nothing)
+	$(AWS_SETUP) plan
+
+aws-setup:       ## create the missing AWS resources (bucket, ECR, secrets, roles, instance)
+	$(AWS_SETUP) setup
+
+aws-upload:      ## upload data/ and the model registry (artifacts/) to the S3 bucket
+	aws s3 sync data s3://$(shell $(AWS_SETUP) bucket)/data --only-show-errors
+	aws s3 sync artifacts s3://$(shell $(AWS_SETUP) bucket)/artifacts --only-show-errors
+
+aws-status:      ## resources and instance state
+	$(AWS_SETUP) status
+
+aws-start:       ## start the instance (k3s and the CronJobs resume by themselves)
+	$(AWS_SETUP) start
+
+aws-stop:        ## stop the instance when you are not using it (disk and data are kept)
+	$(AWS_SETUP) stop
+
+aws-shell:       ## terminal on the instance through SSM (then: sudo k3s kubectl -n tickettriage get pods)
+	aws ssm start-session --target $(shell $(AWS_SETUP) instance-id)
+
+aws-api:         ## tunnel the cloud api to http://127.0.0.1:8002 through SSM (keep it open)
+	aws ssm start-session --target $(shell $(AWS_SETUP) instance-id) --document-name AWS-StartPortForwardingSession --parameters "portNumber=30080,localPortNumber=8002"
+
+aws-teardown:    ## delete every AWS resource of the project (asks for --yes)
+	$(AWS_SETUP) teardown
